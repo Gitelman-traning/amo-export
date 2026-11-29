@@ -1,0 +1,18 @@
+[Unit]
+Description=amoCRM first-line diagnostic bookings to the chessboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=gitelman-amo-chess
+EnvironmentFile=/etc/gitelman-amo-chess.conf
+LoadCredentialEncrypted=AMO_TOKEN_REPORTS:/etc/credstore.encrypted/gitelman-amo-chess-reports.cred
+LoadCredentialEncrypted=GOOGLE_SA_JSON_B64:/etc/credstore.encrypted/gitelman-amo-chess-sheets.cred
+ExecStart=/usr/local/bin/node /opt/gitelman-amo-chess/sync.mjs --state /var/lib/gitelman-amo-chess/cursor.json --apply
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
