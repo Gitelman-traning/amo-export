@@ -10,7 +10,7 @@ StateDirectory=gitelman-amo-chess
 EnvironmentFile=/etc/gitelman-amo-chess.conf
 LoadCredentialEncrypted=AMO_TOKEN_REPORTS:/etc/credstore.encrypted/gitelman-amo-chess-reports.cred
 LoadCredentialEncrypted=GOOGLE_SA_JSON_B64:/etc/credstore.encrypted/gitelman-amo-chess-sheets.cred
-ExecStart=/usr/local/bin/node /opt/gitelman-amo-chess/sync.mjs --state /var/lib/gitelman-amo-chess/cursor.json --apply
+ExecStart=/usr/local/bin/node --dns-result-order=ipv4first --no-network-family-autoselection /opt/gitelman-amo-chess/sync.mjs --state /var/lib/gitelman-amo-chess/cursor.json --apply
 TimeoutStartSec=15min
 NoNewPrivileges=yes
 PrivateTmp=yes

@@ -10,7 +10,12 @@ const HEADERS = ['ID','Имя','Должность','Кол-во сотрудн�
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function json(url, options = {}) {
-  const res = await fetch(url, {...options, signal: AbortSignal.timeout(40000), redirect: 'error'});
+  let res;
+  try {
+    res=await fetch(url, {...options, signal: AbortSignal.timeout(40000), redirect: 'error'});
+  } catch(error) {
+    throw Error(new URL(url).hostname+' '+(error.cause?.code??error.name));
+  }
   if (!res.ok) {
     const host=new URL(url).hostname;
     const detail=host==='sheets.googleapis.com' ? (await res.json().catch(()=>({}))).error?.message : '';
