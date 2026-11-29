@@ -1,0 +1,22 @@
+[Unit]
+Description=Receive amoCRM chessboard booking notifications
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=gitelman-amo-chess-hook
+EnvironmentFile=/etc/gitelman-amo-chess.conf
+LoadCredentialEncrypted=AMO_TOKEN_REPORTS:/etc/credstore.encrypted/gitelman-amo-chess-reports.cred
+LoadCredentialEncrypted=GOOGLE_SA_JSON_B64:/etc/credstore.encrypted/gitelman-amo-chess-sheets.cred
+LoadCredentialEncrypted=AMO_CHESS_HOOK_KEY:/etc/credstore.encrypted/gitelman-amo-chess-hook.cred
+ExecStart=/usr/local/bin/node --dns-result-order=ipv4first --no-network-family-autoselection /opt/gitelman-amo-chess/hook.mjs
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

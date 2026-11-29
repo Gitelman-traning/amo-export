@@ -3,7 +3,7 @@ import {readFile, rename, writeFile} from 'node:fs/promises';
 import {parseArgs} from 'node:util';
 import {pathToFileURL} from 'node:url';
 
-const PIPELINE = 8733326, ASSIGNED = 70705178, DIAG = 1426301;
+export const PIPELINE = 8733326, ASSIGNED = 70705178, DIAG = 1426301;
 const DAY = 86400, MOSCOW = 10800;
 const AMO = 'https://pavelgitelman.amocrm.ru';
 const HEADERS = ['ID','Имя','Должность','Кол-во сотрудников','Оборот компани (млн рублей в год)','Ниша (список)','Ниша','компания название','Сайт','ID контакта','Дата и время диагностики'];
@@ -67,7 +67,7 @@ async function candidatesSince(start,end,token) {
   }
   return candidates;
 }
-async function byIds(path,ids,token,extra={}) {
+export async function byIds(path,ids,token,extra={}) {
   const out = new Map();
   for(let i=0;i<ids.length;i+=50) {
     const data = await amo(path,{'filter[id][]':ids.slice(i,i+50),limit:250,...extra},token);
@@ -86,7 +86,7 @@ function numeric(v) {
   const s=String(v).trim().replace(',','.');
   return s && /^-?\d+(\.\d+)?$/.test(s) ? Number(s) : v;
 }
-function dateSerial(v) {
+export function dateSerial(v) {
   if(v==='') return '';
   const n=Number(v);
   if(!Number.isFinite(n)||n<=0) throw Error('Invalid diagnostic timestamp');
@@ -109,7 +109,7 @@ function update(sheetId,rowIndex,col,values) {
   return {updateCells:{start:{sheetId,rowIndex,columnIndex:col},rows:[{values:cells}],fields:'userEnteredValue'}};
 }
 function day(ts) {return new Date((ts+MOSCOW)*1000).toISOString().slice(0,10);}
-async function secret(name) {
+export async function secret(name) {
   if(process.env[name]) return process.env[name].trim();
   if(process.env.CREDENTIALS_DIRECTORY) return (await readFile(process.env.CREDENTIALS_DIRECTORY+'/'+name,'utf8')).trim();
   throw Error('Missing '+name);
@@ -118,17 +118,7 @@ async function stateAt(file) {
   if(!file) return {};
   try {return JSON.parse(await readFile(file,'utf8'));} catch(e) {if(e.code==='ENOENT') return {};throw e;}
 }
-export async function run({from,stateFile,apply=false}) {
-  if(!stateFile&&!from) throw Error('Provide --state or --from');
-  const state=await stateAt(stateFile), end=Math.floor(Date.now()/1000)-3, today=day(end);
-  const reconcile=state.auditDay!==today;
-  const floor=Date.parse((from??process.env.CHESS_START_DATE)+'T00:00:00+03:00')/1000;
-  if(!Number.isSafeInteger(floor)||floor>end) throw Error('Invalid start date');
-  const start=from?floor:Math.max(floor,Math.min((state.cursor??floor)-120,reconcile?end-2*DAY:end));
-  const token=(await secret('AMO_TOKEN_REPORTS')).replace(/^Bearer\s+/i,'');
-  const candidates=await candidatesSince(start,end,token);
-  const report={from:new Date(start*1000).toISOString(),to:new Date(end*1000).toISOString(),dailyCheck:reconcile,candidates:candidates.size,added:[],updated:[],missing:[]};
-  if(candidates.size) {
+async function openSheet() {
     const id=process.env.CHESS_SHEET_ID;
     const gid=Number(process.env.CHESS_SHEET_GID);
     if(!id||!Number.isSafeInteger(gid)) throw Error('Missing sheet configuration');
@@ -140,6 +130,19 @@ export async function run({from,stateFile,apply=false}) {
     if(!sheet || meta.properties.locale!=='ru_RU' || meta.properties.timeZone!=='Europe/Moscow') throw Error('Unexpected sheet or locale');
     const name="'"+sheet.title.replaceAll("'","''")+"'";
     const values=async(range,render='UNFORMATTED_VALUE')=>(await json(base+'/values/'+encodeURIComponent(name+'!'+range)+'?valueRenderOption='+render,{headers})).values??[];
+    return {headers,base,sheet,gid,values};
+}
+export async function loadTracked() {
+  const {values,sheet}=await openSheet();
+  const rows=await values('A1:K'+sheet.gridProperties.rowCount);
+  if(!HEADERS.every((v,i)=>String(rows[0]?.[i]??'').trim()===v)) throw Error('Sheet headers changed');
+  return new Map(rows.slice(1).filter(r=>r[0]).map(r=>[Number(r[0]),r[10]??'']));
+}
+export function leadDate(lead) {return dateSerial(field(lead,DIAG));}
+export async function syncCandidates(candidates,token,apply) {
+  const report={candidates:candidates.size,added:[],updated:[],missing:[]};
+  if(candidates.size) {
+    const {headers,base,sheet,gid,values}=await openSheet();
     const rows=await values('A1:K'+sheet.gridProperties.rowCount);
     if(!HEADERS.every((v,i)=>String(rows[0]?.[i]??'').trim()===v)) throw Error('Sheet headers changed');
     const positions=new Map();
@@ -186,11 +189,23 @@ export async function run({from,stateFile,apply=false}) {
     }
     report.totalBefore=positions.size;
   }
+  return report;
+}
+export async function run({from,stateFile,apply=false}) {
+  if(!stateFile&&!from) throw Error('Provide --state or --from');
+  const state=await stateAt(stateFile), end=Math.floor(Date.now()/1000)-3, today=day(end);
+  const reconcile=state.auditDay!==today;
+  const floor=Date.parse((from??process.env.CHESS_START_DATE)+'T00:00:00+03:00')/1000;
+  if(!Number.isSafeInteger(floor)||floor>end) throw Error('Invalid start date');
+  const start=from?floor:Math.max(floor,Math.min((state.cursor??floor)-120,reconcile?end-2*DAY:end));
+  const token=(await secret('AMO_TOKEN_REPORTS')).replace(/^Bearer\s+/i,'');
+  const candidates=await candidatesSince(start,end,token);
+  const report=await syncCandidates(candidates,token,apply);
   if(apply&&stateFile) {
     await writeFile(stateFile+'.tmp',JSON.stringify({cursor:end,auditDay:today}),{mode:0o600});
     await rename(stateFile+'.tmp',stateFile);
   }
-  console.log(JSON.stringify({...report,mode:apply?'live':'preview'}));
+  console.log(JSON.stringify({...report,from:new Date(start*1000).toISOString(),to:new Date(end*1000).toISOString(),dailyCheck:reconcile,mode:apply?'live':'preview'}));
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   const {values}=parseArgs({options:{from:{type:'string'},state:{type:'string'},apply:{type:'boolean',default:false}}});

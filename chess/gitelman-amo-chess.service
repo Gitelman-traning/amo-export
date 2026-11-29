@@ -1,18 +1,12 @@
 [Unit]
-Description=amoCRM first-line diagnostic bookings to the chessboard
-After=network-online.target
-Wants=network-online.target
+Description=Queue daily reconciliation for amoCRM chessboard
+After=gitelman-amo-chess-hook.service
+Requires=gitelman-amo-chess-hook.service
 
 [Service]
 Type=oneshot
+ExecStart=/usr/bin/curl --silent --show-error --fail --max-time 60 --retry 6 --retry-connrefused -X POST http://127.0.0.1:4319/internal/reconcile
 DynamicUser=yes
-StateDirectory=gitelman-amo-chess
-EnvironmentFile=/etc/gitelman-amo-chess.conf
-LoadCredentialEncrypted=AMO_TOKEN_REPORTS:/etc/credstore.encrypted/gitelman-amo-chess-reports.cred
-LoadCredentialEncrypted=GOOGLE_SA_JSON_B64:/etc/credstore.encrypted/gitelman-amo-chess-sheets.cred
-ExecStart=/usr/local/bin/node --dns-result-order=ipv4first --no-network-family-autoselection /opt/gitelman-amo-chess/sync.mjs --state /var/lib/gitelman-amo-chess/cursor.json --apply
-TimeoutStartSec=15min
 NoNewPrivileges=yes
-PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes

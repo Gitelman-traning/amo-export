@@ -1,8 +1,8 @@
 [Unit]
-Description=Check new bookings and reschedules every minute
+Description=Reconcile chessboard bookings daily at 03:15 Moscow
 
 [Timer]
-OnCalendar=*-*-* *:*:05
+OnCalendar=*-*-* 03:15:00 Europe/Moscow
 AccuracySec=2s
 Persistent=true
 
