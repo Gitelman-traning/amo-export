@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
+from amo_read import amo_read_json
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 
@@ -273,25 +274,7 @@ def run_url_line():
 # ============================================================
 
 def amo_get(path, params=None):
-    url = path if path.startswith('http') else AMO_BASE_URL + path
-    headers = {
-        'Authorization': f'Bearer {AMO_TOKEN}',
-        'Accept': 'application/json',
-        'Content-Type': 'application/json',
-    }
-    for attempt in range(5):
-        r = requests.get(url, headers=headers, params=params, timeout=90)
-        if r.status_code == 204:
-            return {}
-        if r.status_code == 200:
-            return r.json()
-        if r.status_code in (429, 500, 502, 503, 504):
-            wait = 2 ** attempt
-            print(f"  amo {r.status_code}, повтор через {wait}с...")
-            time.sleep(wait)
-            continue
-        raise RuntimeError(f"amoCRM {r.status_code}: {r.text[:300]} ({url})")
-    raise RuntimeError(f"amoCRM: не удалось получить {url}")
+    return amo_read_json(AMO_BASE_URL, AMO_TOKEN, path, params)
 
 
 def fetch_events(ts_from, ts_to, creator_ids=None):
