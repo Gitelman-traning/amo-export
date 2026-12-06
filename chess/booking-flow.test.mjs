@@ -46,4 +46,15 @@ test('one stored row across assignment, duplicate, reschedule and clearing the d
   date(null);await syncCandidates(changed,'test',true);
   assert.equal(fixture[1][10],'');assert.deepEqual(fixture[1].slice(0,10),rest);
   assert.deepEqual(writes,[[1,0,11],[1,10,1],[1,10,1]]);
+
+  const twin=['124','Другая сделка'];
+  fixture.push([...twin],[...twin]);
+  const candidates=new Map([[124,{first:0}],[123,{first:0}]]);
+  let seen;
+  date(1800172800);
+  const result=await syncCandidates(candidates,'test',true,duplicates=>{seen=duplicates;});
+  assert.deepEqual(result.duplicateIds,[124]);
+  assert.deepEqual(seen.get(124),[3,4]);
+  assert.deepEqual(result.updated,[123]);
+  assert.deepEqual(fixture.slice(2),[twin,twin]);
 });

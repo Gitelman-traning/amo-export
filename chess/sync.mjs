@@ -132,27 +132,37 @@ async function openSheet() {
     const values=async(range,render='UNFORMATTED_VALUE')=>(await json(base+'/values/'+encodeURIComponent(name+'!'+range)+'?valueRenderOption='+render,{headers})).values??[];
     return {headers,base,sheet,gid,values};
 }
-export async function loadTracked() {
+function sheetIndex(rows) {
+  const positions=new Map(), duplicates=new Map();
+  for(let i=1;i<rows.length;i++) {
+    if(!rows[i][0]) continue;
+    const id=Number(rows[i][0]);
+    if(!Number.isSafeInteger(id)||id<=0) throw Error('Invalid sheet ID on row '+(i+1));
+    if(!positions.has(id)) {positions.set(id,i);continue;}
+    if(!duplicates.has(id)) duplicates.set(id,[positions.get(id)+1]);
+    duplicates.get(id).push(i+1);
+  }
+  return {positions,duplicates};
+}
+export async function loadTracked(observeDuplicates) {
   const {values,sheet}=await openSheet();
   const rows=await values('A1:K'+sheet.gridProperties.rowCount);
   if(!HEADERS.every((v,i)=>String(rows[0]?.[i]??'').trim()===v)) throw Error('Sheet headers changed');
-  return new Map(rows.slice(1).filter(r=>r[0]).map(r=>[Number(r[0]),r[10]??'']));
+  const {positions,duplicates}=sheetIndex(rows);
+  observeDuplicates?.(duplicates);
+  return new Map(Array.from(positions,([id,i])=>[id,rows[i][10]??'']));
 }
 export function leadDate(lead) {return dateSerial(field(lead,DIAG));}
-export async function syncCandidates(candidates,token,apply) {
+export async function syncCandidates(candidates,token,apply,observeDuplicates) {
   const report={candidates:candidates.size,added:[],updated:[],missing:[]};
   if(candidates.size) {
     const {headers,base,sheet,gid,values}=await openSheet();
     const rows=await values('A1:K'+sheet.gridProperties.rowCount);
     if(!HEADERS.every((v,i)=>String(rows[0]?.[i]??'').trim()===v)) throw Error('Sheet headers changed');
-    const positions=new Map();
-    rows.slice(1).forEach((r,i)=>{
-      if(!r[0]) return;
-      const k=Number(r[0]);
-      if(!Number.isSafeInteger(k)||positions.has(k)) throw Error('Invalid or duplicate sheet ID on row '+(i+2));
-      positions.set(k,i+1);
-    });
-    const ordered=[...candidates].filter(([k,c])=>Number.isFinite(c.first)||positions.has(k)).sort((a,b)=>a[1].first-b[1].first||a[0]-b[0]);
+    const {positions,duplicates}=sheetIndex(rows);
+    if(apply) observeDuplicates?.(duplicates);
+    if(duplicates.size) report.duplicateIds=[...duplicates.keys()];
+    const ordered=[...candidates].filter(([k,c])=>!duplicates.has(k)&&(Number.isFinite(c.first)||positions.has(k))).sort((a,b)=>a[1].first-b[1].first||a[0]-b[0]);
     const leads=await byIds('leads',ordered.map(([k])=>k),token,{with:'contacts'});
     const contactIds=[...new Set(ordered.filter(([k,c])=>leads.has(k)&&Number.isFinite(c.first)).map(([k])=>mainContact(leads.get(k))).filter(Boolean))];
     const contacts=await byIds('contacts',contactIds,token);
@@ -191,7 +201,7 @@ export async function syncCandidates(candidates,token,apply) {
   }
   return report;
 }
-export async function run({from,stateFile,apply=false}) {
+export async function run({from,stateFile,apply=false,observeDuplicates}) {
   if(!stateFile&&!from) throw Error('Provide --state or --from');
   const state=await stateAt(stateFile), end=Math.floor(Date.now()/1000)-3, today=day(end);
   const reconcile=state.auditDay!==today;
@@ -200,7 +210,7 @@ export async function run({from,stateFile,apply=false}) {
   const start=from?floor:Math.max(floor,Math.min((state.cursor??floor)-120,reconcile?end-2*DAY:end));
   const token=(await secret('AMO_TOKEN_REPORTS')).replace(/^Bearer\s+/i,'');
   const candidates=await candidatesSince(start,end,token);
-  const report=await syncCandidates(candidates,token,apply);
+  const report=await syncCandidates(candidates,token,apply,observeDuplicates);
   if(apply&&stateFile) {
     await writeFile(stateFile+'.tmp',JSON.stringify({cursor:end,auditDay:today}),{mode:0o600});
     await rename(stateFile+'.tmp',stateFile);

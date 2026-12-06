@@ -7,6 +7,8 @@ Wants=network-online.target
 DynamicUser=yes
 StateDirectory=gitelman-amo-chess-hook
 EnvironmentFile=/etc/gitelman-amo-chess.conf
+Environment=CHESS_REPORT_CHAT_ID=-1003982575444
+LoadCredentialEncrypted=CHESS_REPORT_BOT_TOKEN:/etc/credstore.encrypted/gitelman-amo-chess-notify.cred
 LoadCredentialEncrypted=AMO_TOKEN_REPORTS:/etc/credstore.encrypted/gitelman-amo-chess-reports.cred
 LoadCredentialEncrypted=GOOGLE_SA_JSON_B64:/etc/credstore.encrypted/gitelman-amo-chess-sheets.cred
 LoadCredentialEncrypted=AMO_CHESS_HOOK_KEY:/etc/credstore.encrypted/gitelman-amo-chess-hook.cred

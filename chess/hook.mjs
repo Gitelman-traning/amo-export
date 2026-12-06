@@ -47,6 +47,7 @@ export function inbox(db) {
   const put=db.prepare('INSERT INTO inbox VALUES(?,?,1) ON CONFLICT(id) DO UPDATE SET assigned=max(assigned,excluded.assigned),rev=rev+1');
   const has=db.prepare('SELECT 1 FROM inbox WHERE id=?');
   const remove=db.prepare('DELETE FROM inbox WHERE id=? AND rev=?');
+  db.exec('CREATE TABLE IF NOT EXISTS sheet_duplicates(id INTEGER PRIMARY KEY, sheet_rows TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0)');
   return {
     accept(events,tracked) {
       db.exec('BEGIN IMMEDIATE');
@@ -63,10 +64,40 @@ export function inbox(db) {
     },
     batch:()=>db.prepare('SELECT id,assigned,rev FROM inbox ORDER BY id LIMIT 100').all(),
     done:rows=>{for(const r of rows)remove.run(r.id,r.rev);},
+    observeDuplicates(duplicates) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        // Clearing a duplicate releases a full refresh even if the original event is now outside the audit window.
+        for(const {id} of db.prepare('SELECT id FROM sheet_duplicates').all()) {
+          if(duplicates.has(id)) continue;
+          put.run(id,1);
+          db.prepare('DELETE FROM sheet_duplicates WHERE id=?').run(id);
+        }
+        const save=db.prepare('INSERT INTO sheet_duplicates(id,sheet_rows) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET sheet_rows=excluded.sheet_rows');
+        for(const [id,rows] of duplicates) save.run(id,rows.join(', '));
+        db.exec('COMMIT');
+      }catch(e){db.exec('ROLLBACK');throw e;}
+    },
+    pendingAlerts:()=>db.prepare('SELECT id,sheet_rows FROM sheet_duplicates WHERE notified=0 ORDER BY id LIMIT 20').all(),
+    alertSent:row=>db.prepare('UPDATE sheet_duplicates SET notified=1 WHERE id=? AND sheet_rows=?').run(row.id,row.sheet_rows),
     requestAudit:()=>db.prepare('INSERT OR IGNORE INTO audit VALUES(1)').run(),
     needsAudit:()=>Boolean(db.prepare('SELECT 1 FROM audit').get()),
     finishAudit:()=>db.prepare('DELETE FROM audit WHERE id=1').run(),
   };
+}
+
+export async function sendDuplicateAlert(alerts) {
+  const token=await secret('CHESS_REPORT_BOT_TOKEN');
+  const chat=process.env.CHESS_REPORT_CHAT_ID;
+  if(!chat) throw Error('Missing report chat');
+  const lines=alerts.map(row=>'Сделка '+row.id+' — строки '+row.sheet_rows.split(', ').slice(0,8).join(', '));
+  const text=['Шахматка 2026 · повтор ID на листе «АВТОВЫГРУЗКА»',...lines,
+    'Сверьте строки и оставьте одну запись на сделку. Остальные сделки выгружаются.'].join('\n');
+  const res=await fetch('https://api.telegram.org/bot'+token+'/sendMessage',{
+    method:'POST',redirect:'error',signal:AbortSignal.timeout(12000),headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({chat_id:chat,text})
+  }).catch(()=>{throw Error('Telegram connection failed');});
+  if(!res.ok||!(await res.json()).ok) throw Error('Telegram HTTP '+res.status);
 }
 
 async function serve() {
@@ -77,7 +108,21 @@ async function serve() {
   const endpoint=Buffer.from('/hooks/amo-chess/'+key);
   const token=(await secret('AMO_TOKEN_REPORTS')).replace(/^Bearer\s+/i,'');
   const queue=inbox(new DatabaseSync(dir+'/inbox.sqlite'));
-  let tracked=await loadTracked(), busy=false, timer, retry=3000;
+  let tracked=await loadTracked(queue.observeDuplicates), busy=false, timer, retry=3000;
+  let sending=false;
+  async function notifyDuplicates() {
+    if(sending) return;
+    sending=true;
+    try {
+      const alerts=queue.pendingAlerts();
+      if(!alerts.length) return;
+      await sendDuplicateAlert(alerts);
+      for(const row of alerts) queue.alertSent(row);
+    }catch(e){console.error('Duplicate alert pending:',e.message);}
+    finally{sending=false;}
+  }
+  setInterval(notifyDuplicates,60000).unref();
+  void notifyDuplicates();
   function wake(delay=1500) {
     if(busy||timer)return;
     timer=setTimeout(()=>{timer=undefined;void drain();},delay);
@@ -88,8 +133,8 @@ async function serve() {
     let failed=false;
     try {
       if(queue.needsAudit()) {
-        await run({stateFile:dir+'/audit.json',apply:true});
-        tracked=await loadTracked();queue.finishAudit();
+        await run({stateFile:dir+'/audit.json',apply:true,observeDuplicates:queue.observeDuplicates});
+        tracked=await loadTracked(queue.observeDuplicates);queue.finishAudit();
       }
       const batch=queue.batch();
       if(batch.length) {
@@ -100,8 +145,8 @@ async function serve() {
           else if(leads.has(r.id)&&!almostSame(leadDate(leads.get(r.id)),tracked.get(r.id)))
             changed.set(r.id,{first:Infinity});
         }
-        const result=await syncCandidates(changed,token,true);
-        if(changed.size) tracked=await loadTracked();
+        const result=await syncCandidates(changed,token,true,queue.observeDuplicates);
+        if(changed.size) tracked=await loadTracked(queue.observeDuplicates);
         console.log(JSON.stringify({source:'webhook',assignments:batch.filter(r=>r.assigned).map(r=>r.id),checkedDates:updates.map(r=>r.id),...result}));
         queue.done(batch);
       }
