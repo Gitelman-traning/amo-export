@@ -4,14 +4,14 @@
 Транскрибация записей Zoom → Google Docs, ссылка в лист «дпд».
 Замена n8n-воркфлоу «Транскрибация зумов (G/H, по расписанию)» (onAVa33RGViML8Ey).
 
-Логика 1-в-1:
+Ночная очередь:
   1. Читает лист «ZOOM» (заголовки в строке 1931), лист «дпд».
   2. Берёт строки, которых ещё нет в «дпд» с заполненным transcribation.
   3. Для каждой: чистит ссылку Zoom и код доступа (из ссылки, иначе из «Код доступа»).
-  4. Apify-задача достаёт аудио записи → скачиваем mp4 → Deepgram (рус.) расшифровывает.
+  4. Apify-задача достаёт аудио записи → скачиваем только аудио → Deepgram (рус.) расшифровывает.
   5. Создаёт Google Doc с текстом, пишет ссылку на док в «дпд» (upsert по ID).
 
-Запуск по расписанию (внешний триггер cron-job.org → GitHub API), 22:20 МСК.
+Запуск по расписанию (внешний триггер cron-job.org → GitHub API), 01:20 МСК.
 
 15.10.2026: расшифровка общая с разбором встречи Штаба (shtab/collector/debrief.py). Перед Apify/Deepgram спрашиваем Штаб
 (/api/transcript по ID сделки) — если днём запись уже расшифровал разбор, док делаем из готового текста. Свою расшифровку
@@ -23,6 +23,8 @@ import re
 import sys
 import time
 import tempfile
+from pathlib import Path
+from zoom_guard import StopGuard, report
 
 import requests
 from google.oauth2.service_account import Credentials
@@ -46,8 +48,8 @@ SHTAB_TOKEN = os.environ.get("SHTAB_TOKEN", "").strip()
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
-POLL_INTERVAL = 60      # пауза между опросами статуса Apify, сек
-MAX_POLLS = 30          # максимум опросов на одну запись (30 мин), потом пропуск
+POLL_INTERVAL = 10      # пауза между опросами статуса Apify, сек
+MAX_POLLS = 65          # задача на 10 минут плюс запас для получения результата
 MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN") or "21")  # максимум записей за прогон (≈2 дневные нормы);
                         # берём НОВЕЙШИЕ по «Дата Диагностика проведена», старый бэклог не грызём.
                         # Можно переопределить через ручной запуск (поле limit) для теста.
@@ -137,15 +139,18 @@ def parse_row(zoom_row):
 
 
 def send_telegram(text):
+    """Telegram must confirm delivery. Never expose the token in exception URLs."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram-отбивка пропущена (нет секретов).")
-        return
+        raise RuntimeError('TELEGRAM_NOT_CONFIGURED')
     try:
-        requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-                      json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "disable_web_page_preview": True},
-                      timeout=30)
-    except Exception as ex:
-        print(f"Telegram ошибка: {ex}")
+        res = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                            json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "disable_web_page_preview": True},
+                            timeout=30)
+        if res.ok and res.json().get('ok') is True:
+            return
+    except (requests.RequestException, ValueError):
+        pass
+    raise RuntimeError('TELEGRAM_DELIVERY_FAILED')
 
 
 def run_url_line():
@@ -161,7 +166,7 @@ def run_url_line():
 
 def apify_start(share_url, passcode):
     r = requests.post(f"https://api.apify.com/v2/actor-tasks/{APIFY_TASK}/runs",
-                      params={'token': APIFY_TOKEN},
+                      params={'timeout': 600}, headers={'Authorization': 'Bearer ' + APIFY_TOKEN},
                       json={'shareUrl': share_url, 'passcode': passcode}, timeout=60)
     r.raise_for_status()
     return r.json()['data']['id']
@@ -172,7 +177,7 @@ def apify_wait(run_id):
     for _ in range(MAX_POLLS):
         time.sleep(POLL_INTERVAL)
         r = requests.get(f"https://api.apify.com/v2/actor-runs/{run_id}",
-                         params={'token': APIFY_TOKEN}, timeout=60)
+                         headers={'Authorization': 'Bearer ' + APIFY_TOKEN}, timeout=60)
         r.raise_for_status()
         st = r.json()['data']['status']
         if st in ('READY', 'RUNNING', 'TIMING-OUT'):
@@ -183,7 +188,7 @@ def apify_wait(run_id):
 
 def apify_result(run_id):
     r = requests.get(f"https://api.apify.com/v2/actor-runs/{run_id}/dataset/items",
-                     params={'token': APIFY_TOKEN, 'clean': 'true'}, timeout=120)
+                     headers={'Authorization': 'Bearer ' + APIFY_TOKEN}, params={'clean': 'true'}, timeout=120)
     r.raise_for_status()
     items = r.json()
     return items[0] if items else {}
@@ -197,13 +202,21 @@ def download_audio(url, referer, cookie, filename):
         'User-Agent': USER_AGENT,
         'Content-Disposition': f'attachment; filename="{filename}"',
     }
-    r = requests.get(url, headers=headers, stream=True, timeout=600)
-    r.raise_for_status()
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.mp4')
-    for chunk in r.iter_content(1 << 20):
-        tmp.write(chunk)
-    tmp.close()
-    return tmp.name
+    with requests.get(url, headers=headers, stream=True, timeout=600) as r:
+        r.raise_for_status()
+        if r.headers.get('content-type', '').lower().startswith(('text/', 'application/json')):
+            raise ValueError('NOT_AUDIO')
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.m4a')
+        try:
+            with tmp:
+                for chunk in r.iter_content(1 << 20):
+                    tmp.write(chunk)
+                if not tmp.tell():
+                    raise ValueError('EMPTY_AUDIO')
+            return tmp.name
+        except Exception:
+            Path(tmp.name).unlink(missing_ok=True)
+            raise
 
 
 def deepgram_ok():
@@ -215,14 +228,18 @@ def deepgram_ok():
         r = requests.post("https://api.deepgram.com/v1/listen?model=nova-3&language=ru",
                           headers={'Content-Type': 'audio/wav', 'Authorization': f'Token {DEEPGRAM_TOKEN}'}, data=buf.getvalue(), timeout=60)
     except requests.RequestException:
-        return True
-    return r.status_code != 402
+        raise RuntimeError('DEEPGRAM_UNAVAILABLE') from None
+    if r.status_code == 402:
+        return False
+    if not r.ok:
+        raise RuntimeError('DEEPGRAM_HTTP_' + str(r.status_code))
+    return True
 
 
 def deepgram_transcribe(path):
     with open(path, 'rb') as f:
         r = requests.post(DEEPGRAM_URL,
-                          headers={'Content-Type': 'video/mp4', 'Authorization': f'Token {DEEPGRAM_TOKEN}'},
+                          headers={'Content-Type': 'audio/mp4', 'Authorization': f'Token {DEEPGRAM_TOKEN}'},
                           data=f, timeout=1800)
     r.raise_for_status()
     return r.json()
@@ -262,12 +279,16 @@ def shtab_share(deal, dg, share_url):
 #  Google
 # ============================================================
 
-def google_clients():
+def google_sheets(readonly=False):
     import json
     # таблицы — сервис-аккаунт (у него есть доступ к «маркетинг»)
     sa = Credentials.from_service_account_info(
-        json.loads(GOOGLE_SA_JSON), scopes=['https://www.googleapis.com/auth/spreadsheets'])
-    sheets = build('sheets', 'v4', credentials=sa, cache_discovery=False).spreadsheets().values()
+        json.loads(GOOGLE_SA_JSON), scopes=['https://www.googleapis.com/auth/spreadsheets' + ('.readonly' if readonly else '')])
+    return build('sheets', 'v4', credentials=sa, cache_discovery=False).spreadsheets().values()
+
+
+def google_clients():
+    sheets = google_sheets()
     # доки — OAuth реального пользователя (у сервис-аккаунта нет Drive для создания файлов)
     oauth = UserCredentials(
         None, refresh_token=GOOGLE_OAUTH_REFRESH_TOKEN,
@@ -306,177 +327,187 @@ def create_doc(docs, drive, title, text):
 #  Основная логика
 # ============================================================
 
-def main():
-    if ONLY_DEAL and not ONLY_DEAL.isdigit():
-        raise ValueError("ONLY_DEAL должен содержать числовой ID сделки")
-    missing = [n for n, v in [('APIFY_TOKEN', APIFY_TOKEN), ('DEEPGRAM_TOKEN', DEEPGRAM_TOKEN),
-                              ('GOOGLE_SERVICE_ACCOUNT_JSON', GOOGLE_SA_JSON),
-                              ('GOOGLE_OAUTH_CLIENT_ID', GOOGLE_OAUTH_CLIENT_ID),
-                              ('GOOGLE_OAUTH_CLIENT_SECRET', GOOGLE_OAUTH_CLIENT_SECRET),
-                              ('GOOGLE_OAUTH_REFRESH_TOKEN', GOOGLE_OAUTH_REFRESH_TOKEN)] if not v]
-    if missing:
-        print("ОШИБКА: нет переменных окружения: " + ", ".join(missing))
-        sys.exit(1)
+def has_result(value):
+    # Sheets displays a Google Drive smart chip as its title (usually the deal ID).
+    text = str(value or '').strip()
+    return bool(text and not text.startswith('#'))
 
-    sheets, docs, drive = google_clients()
 
-    # --- читаем ZOOM и дпд ---
-    _, zoom_rows = read_tab(sheets, ZOOM_TAB, ZOOM_HEADER_ROW)
-    dpd_resp = sheets.get(spreadsheetId=MARKETING_SHEET_ID, range=f"'{DPD_TAB}'!1:100000").execute()
-    dpd_data = dpd_resp.get('values', [])
-    dpd_headers = dpd_data[0] if dpd_data else ['amo_link', 'ID', 'first_name', 'last_name',
-                                                'company', 'zoom_share_url', 'zoom_passcode', 'transcribation']
-    id_col = dpd_headers.index('ID') if 'ID' in dpd_headers else -1
-    tr_col = dpd_headers.index('transcribation') if 'transcribation' in dpd_headers else -1
-
-    id_to_row, done = {}, set()
-    for i, raw in enumerate(dpd_data[1:]):
-        rownum = i + 2
-        rid = str(raw[id_col]).strip() if 0 <= id_col < len(raw) else ''
-        tr = str(raw[tr_col]).strip() if 0 <= tr_col < len(raw) else ''
-        if rid:
-            id_to_row[rid] = rownum
-        if rid and tr:
-            done.add(rid)
-
-    # --- собираем очередь ---
-    pending = []
-    for zr in zoom_rows:
-        rid = str(zr.get('ID') or '').strip()
-        if ONLY_DEAL and rid != ONLY_DEAL:
+def read_dpd(sheets):
+    rows = sheets.get(spreadsheetId=MARKETING_SHEET_ID,
+                      range=f"'{DPD_TAB}'!1:100000").execute().get('values', [])
+    headers = rows[0]
+    id_col, tr_col = headers.index('ID'), headers.index('transcribation')
+    indexed = {}
+    for num, row in enumerate(rows[1:], 2):
+        rid = str(row[id_col]).strip() if id_col < len(row) else ''
+        if not rid:
             continue
-        parsed = parse_row(zr)
+        ready = tr_col < len(row) and has_result(row[tr_col])
+        if rid not in indexed or ready:
+            indexed[rid] = (num, ready)
+    return headers, indexed
+
+
+def save_result(sheets, headers, indexed, row, doc_url):
+    values = {'ID': row['ID'], 'first_name': row['first_name'],
+              'zoom_share_url': row['share_url'], 'zoom_passcode': row['passcode'],
+              'transcribation': doc_url}
+    rid = row['ID']
+    if rid in indexed:
+        num = indexed[rid][0]
+        data = [{'range': f"'{DPD_TAB}'!{col_letter(headers.index(k))}{num}",
+                 'values': [[safe_cell(v)]]} for k, v in values.items() if k in headers]
+        sheets.batchUpdate(spreadsheetId=MARKETING_SHEET_ID,
+                           body={'valueInputOption': 'USER_ENTERED', 'data': data}).execute()
+    else:
+        cells = [''] * len(headers)
+        for key, value in values.items():
+            if key in headers:
+                cells[headers.index(key)] = safe_cell(value)
+        sheets.append(spreadsheetId=MARKETING_SHEET_ID, range=f"'{DPD_TAB}'!A1",
+                      valueInputOption='USER_ENTERED', insertDataOption='INSERT_ROWS',
+                      body={'values': [cells]}).execute()
+
+
+def prepare(row, nofunds):
+    rid = row['ID']
+    audio_path = None
+    stage = "SHTAB"
+    result = {'deal': rid}
+    try:
+        transcript = shtab_transcript(rid)
+        if transcript and transcript.strip():
+            return {**result, 'text': transcript, 'source': 'shtab'}
+        if nofunds:
+            return {**result, 'status': 'error', 'reason': 'DEEPGRAM_NO_BALANCE'}
+        stage = 'APIFY'
+        run = apify_start(row['share_url'], row['passcode'])
+        status = apify_wait(run)
+        if status != 'SUCCEEDED':
+            return {**result, 'status': 'error', 'reason': 'APIFY_' + status}
+        item = apify_result(run)
+        if not item.get('audio_url'):
+            reason = str(item.get('audioError') or item.get('error') or 'NO_AUDIO_URL')
+            # Only publish an error code, never Zoom URLs, cookies or passcodes.
+            reason = reason if re.fullmatch(r'[A-Z_0-9-]{1,100}', reason) else 'NO_AUDIO_URL'
+            return {**result, 'status': 'error', 'reason': reason}
+        stage = 'DOWNLOAD'
+        audio_path = download_audio(item['audio_url'], item.get('finalUrl'), item.get('cookieHeader'), rid)
+        stage = 'DEEPGRAM'
+        dg = deepgram_transcribe(audio_path)
+        transcript = dg['results']['channels'][0]['alternatives'][0]['transcript']
+        if not transcript.strip():
+            return {**result, 'status': 'error', 'reason': 'EMPTY_TRANSCRIPT'}
+        shtab_share(rid, dg, row['share_url'])
+        minutes = round(float((dg.get('metadata') or {}).get('duration') or 0) / 60, 1)
+        return {**result, 'text': transcript, 'source': 'deepgram', 'minutes': minutes}
+    except Exception as exc:
+        code = getattr(getattr(exc, 'response', None), 'status_code', None)
+        if stage == 'DEEPGRAM' and code == 402:
+            return {**result, 'status': 'error', 'reason': 'DEEPGRAM_NO_BALANCE'}
+        reason = stage + '_' + ('HTTP_' + str(code) if code else type(exc).__name__)
+        return {**result, 'status': 'error', 'reason': reason}
+    finally:
+        if audio_path:
+            Path(audio_path).unlink(missing_ok=True)
+
+
+def persist(sheets, docs, drive, row, result):
+    """Only the writer calls this. Appends can shift existing row numbers."""
+    text = result.pop('text')
+    rid = row['ID']
+    try:
+        headers, current = read_dpd(sheets)
+        if current.get(rid, (None, False))[1]:
+            return {'deal': rid, 'status': 'already_ready'}
+        doc_id = create_doc(docs, drive, rid, text)
+        url = f'https://docs.google.com/document/d/{doc_id}/edit'
+        save_result(sheets, headers, current, row, url)
+        _, verified = read_dpd(sheets)
+        if not verified.get(rid, (None, False))[1]:
+            return {'deal': rid, 'status': 'error', 'reason': 'GOOGLE_LINK_NOT_SAVED'}
+        return {**result, 'chars': len(text), 'status': 'ready'}
+    except Exception as exc:
+        code = getattr(getattr(exc, 'resp', None), 'status', None)
+        return {'deal': rid, 'status': 'error', 'reason': 'GOOGLE_' + (str(code) if code else type(exc).__name__)}
+
+
+def source_rows(sheets):
+    headers, source = read_tab(sheets, ZOOM_TAB, ZOOM_HEADER_ROW)
+    required = {'ID', 'Ссылка zoom запись', 'Дата Диагностика проведена', 'Код доступа', 'Транскрибация'}
+    if not required.issubset(headers) or not source:
+        raise RuntimeError('ZOOM_TABLE_SCHEMA')
+    return source
+
+
+def pending_rows(source, existing):
+    pending = {}
+    shown = {str(item.get('ID') or '').strip() for item in source if has_result(item.get('Транскрибация'))}
+    for num, item in enumerate(source, ZOOM_HEADER_ROW + 1):
+        rid = str(item.get('ID') or '').strip()
+        if not rid.isdigit() or (ONLY_DEAL and rid != ONLY_DEAL):
+            continue
+        if existing.get(rid, (None, False))[1] or rid in shown:
+            continue
+        parsed = parse_row(item)
         if not parsed:
             continue
-        if rid and rid in done:
-            continue
-        pending.append({
-            'ID': rid, 'amoTag': rid,
-            'first_name': zr.get('Основной контакт') or '',
-            'share_url': parsed['share_url'], 'passcode': parsed['passcode'],
-            'zoom_share_url': parsed['share_url'], 'zoom_passcode': parsed['passcode'],
-            '_diag': diag_sort_key(zr.get('Дата Диагностика проведена')),
-        })
+        date_key = diag_sort_key(item.get('Дата Диагностика проведена'))
+        if rid not in pending or date_key > pending[rid]['date']:
+            pending[rid] = {'ID': rid, 'first_name': item.get('Основной контакт') or '',
+                            'date': date_key, 'num': num, **parsed}
+    return sorted(pending.values(), key=lambda row: row['date'], reverse=True)
 
-    # новейшие сначала, затем ограничиваем размер прогона
-    pending.sort(key=lambda x: x['_diag'], reverse=True)
-    total_pending = len(pending)
-    deferred = 0
-    if total_pending > MAX_PER_RUN:
-        deferred = total_pending - MAX_PER_RUN
-        pending = pending[:MAX_PER_RUN]
 
-    print(f"Строк ZOOM: {len(zoom_rows)}, уже готово: {len(done)}, в очереди: {total_pending}, "
-          f"беру за прогон: {len(pending)}" + (f", отложено: {deferred}" if deferred else ""))
+def main():
+    if ONLY_DEAL and not ONLY_DEAL.isdigit():
+        raise ValueError('INVALID_DEAL')
+    if MAX_PER_RUN < 1:
+        raise ValueError('INVALID_LIMIT')
+    if not all([APIFY_TOKEN, DEEPGRAM_TOKEN, GOOGLE_SA_JSON, GOOGLE_OAUTH_CLIENT_ID,
+                GOOGLE_OAUTH_CLIENT_SECRET, GOOGLE_OAUTH_REFRESH_TOKEN]):
+        raise RuntimeError('MISSING_CONFIGURATION')
+    sheets, docs, drive = google_clients()
+    source = source_rows(sheets)
+    _, existing = read_dpd(sheets)
+    pending = pending_rows(source, existing)
+    print(f'ZOOM rows={len(source)} queue={len(pending)} limit={MAX_PER_RUN}', flush=True)
     if not pending:
-        return {'ok': 0, 'fail': 0, 'total': 0}
+        if not ONLY_DEAL:
+            send_telegram("🟢 Zoom · очередь пуста, новых записей для обработки нет." + run_url_line())
+        return 0
 
-    def upsert(mapping):
-        rid = str(mapping['ID']).strip()
-        if rid in id_to_row:
-            rownum = id_to_row[rid]
-            data_updates = [{'range': f"'{DPD_TAB}'!{col_letter(dpd_headers.index(h))}{rownum}",
-                             'values': [[safe_cell(v)]]}
-                            for h, v in mapping.items() if h in dpd_headers]
-            sheets.batchUpdate(spreadsheetId=MARKETING_SHEET_ID,
-                               body={'valueInputOption': 'USER_ENTERED', 'data': data_updates}).execute()
-        else:
-            rowarr = [''] * len(dpd_headers)
-            for h, v in mapping.items():
-                if h in dpd_headers:
-                    rowarr[dpd_headers.index(h)] = safe_cell(v)
-            resp = sheets.append(spreadsheetId=MARKETING_SHEET_ID, range=f"'{DPD_TAB}'!A1",
-                                 valueInputOption='USER_ENTERED', insertDataOption='INSERT_ROWS',
-                                 body={'values': [rowarr]}).execute()
-            try:
-                rng = resp['updates']['updatedRange'].split('!')[1]
-                id_to_row[rid] = int(re.search(r'(\d+)', rng).group(1))
-            except Exception:
-                pass
-
-    ok = fail = reused = 0
-    nofunds = not deepgram_ok()      # 23.10.2026: с 17.10 Deepgram отвечал 402, а Apify каждую ночь качал записи впустую
-    if nofunds:
-        print("Deepgram: нет баланса (402) — расшифровку не запускаю, беру только готовые из Штаба")
-    for row in pending:
-        rid = row['ID']
-        audio_path = None
-        try:
-            transcript = shtab_transcript(rid)
-            if transcript:
-                print(f"[{rid}] расшифровка уже есть в Штабе (разбор встречи) — Deepgram не зову")
-                doc_id = create_doc(docs, drive, row['amoTag'], transcript)
-                doc_url = f"https://docs.google.com/document/d/{doc_id}/edit"
-                upsert({'ID': row['ID'], 'first_name': row['first_name'],
-                        'zoom_share_url': row['zoom_share_url'], 'zoom_passcode': row['zoom_passcode'],
-                        'transcribation': doc_url})
-                print(f"[{rid}] готово: {doc_url}")
-                ok += 1
-                reused += 1
-                continue
-            if nofunds:
-                fail += 1
-                continue
-            print(f"[{rid}] запуск Apify...")
-            run_id = apify_start(row['share_url'], row['passcode'])
-            status = apify_wait(run_id)
-            if status != 'SUCCEEDED':
-                print(f"[{rid}] Apify статус {status} — пропуск")
-                fail += 1
-                continue
-            item = apify_result(run_id)
-            audio_url = item.get('audio_url')
-            if not audio_url:
-                print(f"[{rid}] нет audio_url — пропуск")
-                fail += 1
-                continue
-            print(f"[{rid}] скачиваю аудио...")
-            audio_path = download_audio(audio_url, item.get('finalUrl'), item.get('cookieHeader'), row['amoTag'])
-            print(f"[{rid}] Deepgram...")
-            dg = deepgram_transcribe(audio_path)
-            transcript = dg['results']['channels'][0]['alternatives'][0]['transcript']
-            shtab_share(rid, dg, row['share_url'])
-            print(f"[{rid}] создаю Google Doc...")
-            doc_id = create_doc(docs, drive, row['amoTag'], transcript)
-            doc_url = f"https://docs.google.com/document/d/{doc_id}/edit"
-            upsert({'ID': row['ID'], 'first_name': row['first_name'],
-                    'zoom_share_url': row['zoom_share_url'], 'zoom_passcode': row['zoom_passcode'],
-                    'transcribation': doc_url})
-            print(f"[{rid}] готово: {doc_url}")
-            ok += 1
-        except Exception as e:
-            print(f"[{rid}] ОШИБКА: {type(e).__name__}: {str(e)[:200]}")
-            fail += 1
-        finally:
-            if audio_path and os.path.exists(audio_path):
-                try:
-                    os.remove(audio_path)
-                except Exception:
-                    pass
-
-    print(f"ГОТОВО. Обработано: {ok} (из них готовых из Штаба: {reused}), ошибок: {fail} (за прогон {len(pending)}, "
-          f"в очереди {total_pending}, отложено {deferred})")
-    return {'ok': ok, 'reused': reused, 'fail': fail, 'nofunds': nofunds, 'total': len(pending), 'queue': total_pending, 'deferred': deferred}
+    guard = StopGuard()
+    done = reused = 0
+    nofunds = not deepgram_ok()
+    for row in pending[:MAX_PER_RUN]:
+        result = prepare(row, nofunds)
+        if 'text' in result:
+            result = persist(sheets, docs, drive, row, result)
+        reason = result.get('reason', '')
+        print(f"ZOOM row={row['num']} status={result['status']} code={reason}", flush=True)
+        guard.observe(reason)
+        if not reason:
+            done += 1
+            reused += int(result.get('source') == 'shtab')
+        if guard.stopped:
+            break
+    failed = sum(guard.errors.values())
+    skipped = len(pending) - failed - done
+    message = report(done, len(pending), skipped, guard, reused)
+    print(message)
+    send_telegram(message + run_url_line())
+    return 1 if guard.stopped or (failed and not done) else 0
 
 
 if __name__ == '__main__':
     try:
-        s = main()
-        if s.get('nofunds'):
-            send_telegram("⚠️ Транскрибация зумов: на Deepgram нет денег (402) — записи не расшифрованы, в очереди "
-                          f"{s.get('queue', 0)}. Пополните Deepgram (аккаунт gitelmanteam@gmail.com)." + run_url_line())
-        if s['total'] > 0:
-            tail = f"\nОсталось на следующий прогон: {s['deferred']}" if s.get('deferred') else ""
-            send_telegram(
-                "✅ Транскрибация зумов\n"
-                f"Обработано: {s['ok']}" + (f" (из них {s['reused']} — готовая расшифровка из Штаба)" if s.get('reused') else "")
-                + f", ошибок: {s['fail']}{tail}"
-                + run_url_line()
-            )
-    except Exception as e:
-        send_telegram(
-            "❌ Транскрибация зумов: ПРОГОН УПАЛ\n"
-            f"Ошибка: {type(e).__name__}: {str(e)[:300]}"
-            + run_url_line()
-        )
-        raise
+        sys.exit(main())
+    except Exception as exc:
+        # Exceptions from the providers can contain signed links and secrets.
+        code = str(exc) if isinstance(exc, RuntimeError) and re.fullmatch(r'[A-Z_0-9]{1,64}', str(exc)) else type(exc).__name__
+        print('ZOOM_FATAL ' + code)
+        if not code.startswith('TELEGRAM_'):
+            send_telegram('🔴 Zoom · ночная обработка прервалась. Ошибка ' + code + run_url_line())
+        sys.exit(1)

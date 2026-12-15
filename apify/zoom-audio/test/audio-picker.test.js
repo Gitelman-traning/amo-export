@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {selectAudioOnly, findRecordingDownload} from '../src/audio-picker.js';
+import {selectAudioOnly, findRecordingDownload, initialRecordingState} from '../src/audio-picker.js';
 
 function fixture({legacy=false, missingAudio=false, selected=[true,true,true]}={}) {
   let clicked=0;
@@ -30,4 +30,20 @@ test('old and new recording menus open; player video buttons are ignored',async(
 });
 test('direct bulk control still takes precedence',async()=>{
   assert.equal(await findRecordingDownload({},async()=>'direct'),'direct');
+});
+
+test('retry the empty player only once when a Zoom script lost its connection', async()=>{
+  for (const [state, failed, retries] of [['unknown',true,1],['unknown',false,0],
+      ['recording_not_found',true,0],['need_password',true,0],['recording',true,0]]) {
+    let reloads=0;
+    const page={async waitForTimeout(){}};
+    await initialRecordingState(page, async()=>({state}), ()=>failed, async()=>{reloads++;});
+    assert.equal(reloads,retries);
+  }
+});
+test('resume after a successful retry without starting a second job', async()=>{
+  let state='unknown';
+  const page={async waitForTimeout(){}};
+  const result=await initialRecordingState(page, async()=>({state}), ()=>true, async()=>{state='recording'});
+  assert.equal(result.state,'recording');
 });

@@ -1,4 +1,5 @@
 name: Транскрибация зумов
+run-name: ${{ (inputs.deal || inputs.limit) && 'Zoom · ручная проверка' || 'Zoom · ночная очередь' }}
 
 on:
   # Запуск приходит извне (cron-job.org → GitHub API), плюс ручной из UI.
@@ -20,14 +21,14 @@ concurrency:
 jobs:
   transcribe:
     runs-on: ubuntu-latest
-    timeout-minutes: 120      # скачивание mp4 + Deepgram по нескольким записям может быть долгим
+    timeout-minutes: 120      # скачивание аудио + Deepgram по нескольким записям может быть долгим
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: python zoom_transcribe.py
+      - run: python -u zoom_transcribe.py
         env:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           DEEPGRAM_TOKEN: ${{ secrets.DEEPGRAM_TOKEN }}

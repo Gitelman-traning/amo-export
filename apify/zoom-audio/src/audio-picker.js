@@ -62,3 +62,18 @@ export async function findRecordingDownload(page, findBulk) {
   }
   return null;
 }
+
+// Only retry initial navigation, before any passcode submission or download.
+export async function initialRecordingState(page, detect, scriptFailed, retry) {
+  let state = await detect(page);
+  let retried = false;
+  for (let poll = 0; state.state === 'unknown' && poll < 30; poll++) {
+    await page.waitForTimeout(1000);
+    if (poll >= 2 && scriptFailed() && !retried) {
+      retried = true;
+      await retry();
+    }
+    state = await detect(page);
+  }
+  return state;
+}
