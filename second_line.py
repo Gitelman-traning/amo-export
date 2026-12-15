@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 from amo_read import amo_read_json
+from first_line_owner import first_line_owner, column_letter as col_letter, FIELD_ID, ID_HEADER, NAME_HEADER
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 
@@ -394,6 +395,7 @@ def build_deal_rows(contact_rows, users, pipelines):
             'Последняя заметка': fmt_dt(nd.get('note')),
             'Текст посл. заметки': nd.get('noteText') or '',
         }
+        first_name, first_id = first_line_owner(l, user_map)
         present = set()
         for f in (l.get('custom_fields_values') or []):
             name = f.get('field_name') or ('field_' + str(f.get('field_id')))
@@ -404,16 +406,19 @@ def build_deal_rows(contact_rows, users, pipelines):
                 row[name] = 'да' if (vals and is_true(vals[0].get('value'))) else 'нет'
             elif ft in ('date', 'date_time'):
                 row[name] = ', '.join(fmt_dt(v.get('value')) for v in vals)
-            elif name == '1-линия ответственный':
-                row[name] = ', '.join(str(user_map.get(str(v.get('value')), v.get('value'))) for v in vals)
+            elif str(f.get('field_id')) == str(FIELD_ID):
+                row[name] = first_name
             else:
                 row[name] = ', '.join(str(v.get('value')) for v in vals)
         for cb in checkbox_fields:
             if cb not in present:
                 row[cb] = 'нет'
+        row[NAME_HEADER], row[ID_HEADER] = first_name, first_id
         rows.append(row)
 
-    return rows, DEAL_FIXED_COLUMNS + custom_cols
+    if ID_HEADER in custom_seen:
+        raise ValueError(f'Имя поля amoCRM занято вычисляемой колонкой «{ID_HEADER}»')
+    return rows, DEAL_FIXED_COLUMNS + custom_cols + [ID_HEADER]
 
 
 # ============================================================
@@ -439,17 +444,27 @@ def ensure_sheet(svc, title):
         print(f"Создал лист «{title}»")
 
 
-def col_letter(n):
-    """Номер колонки (1-based) → буква Google Sheets: 1→A, 27→AA, 47→AU."""
-    s = ''
-    while n > 0:
-        n, r = divmod(n - 1, 26)
-        s = chr(65 + r) + s
-    return s
+def keep_id_position(columns, header):
+    """Keep the ID in its own column even if the number of CRM fields changes."""
+    if header.count(ID_HEADER) > 1:
+        raise ValueError(f'Повторяется заголовок {ID_HEADER}')
+    if ID_HEADER not in header:
+        if len(header) >= len(columns) and header[len(columns)-1]:
+            raise ValueError('Нет свободной колонки для ID первой линии')
+        return columns
+    pos = header.index(ID_HEADER)
+    if pos < len(DEAL_FIXED_COLUMNS):
+        raise ValueError('Колонка ID попала в основные поля сделок')
+    fields = columns[:-1]
+    return fields[:pos] + [''] * max(0, pos-len(fields)) + [ID_HEADER] + fields[pos:]
 
 
 def write_sheet(svc, sheet_name, columns, rows):
     values = svc.values()
+    if sheet_name == SHEET_DEALS and columns and columns[-1] == ID_HEADER:
+        hdr = values.get(spreadsheetId=SECOND_LINE_SHEET_ID, range=f"'{sheet_name}'!1:1",
+                         valueRenderOption='FORMULA').execute()
+        columns = keep_id_position(columns, (hdr.get('values') or [[]])[0])
     # Чистим ТОЛЬКО колонки нашей выгрузки (A..последняя колонка данных).
     # Для листа контактов это A:AU (47 колонок) — правее (AV+) ручные/формульные
     # колонки Никиты, их не трогаем.
