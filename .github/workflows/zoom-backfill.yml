@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       deals:
-        description: 'ID сделок через запятую (до 200); готовые ссылки пропускаются'
+        description: 'ID через запятую или период YYYY-MM-DD..YYYY-MM-DD (до 200 пропущенных)'
         required: true
         type: string
+      mode:
+        description: 'Проверить очередь / восстановить одну / восстановить все'
+        type: choice
+        default: all
+        options: [check, sample, all]
 
 # Share the normal workflow lock: only one Google Sheets writer at a time.
 concurrency:
@@ -16,7 +21,7 @@ concurrency:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,6 +30,7 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -u zoom_backfill.py
         env:
+          BACKFILL_MODE: ${{ inputs.mode }}
           BACKFILL_DEALS: ${{ inputs.deals }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           DEEPGRAM_TOKEN: ${{ secrets.DEEPGRAM_TOKEN }}
