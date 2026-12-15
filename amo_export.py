@@ -29,6 +29,7 @@ import requests
 from dateutil.relativedelta import relativedelta
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
+from first_line_owner import first_line_owner, column_letter, ID_HEADER, NAME_HEADER
 
 # ============================================================
 #  НАСТРОЙКИ — здесь всё, что можно безопасно менять руками.
@@ -144,8 +145,6 @@ FIELD_ALIASES = {
     'галочка по фильтру (1-л)': ['галочка по фильтру (1-л)', 'ЗИН 1-линия', 'ЗИН 1 линия'],
     'Дата ЗИН 2-линия': ['Дата ЗИН 2-линия', 'Дата ЗИН 2 линия', 'Дата ЗИН 2-линии'],
     'галочка по фильтру (2-л)': ['галочка по фильтру (2-л)', 'ЗИН 2-линия', 'ЗИН 2 линия'],
-    '1-линия ответственный': ['1-линия ответственный', '1 линия ответственный',
-                              'Ответственный 1-линия', 'Ответственный 1 линия'],
     'Дата Новый лид': ['Дата Новый лид', 'Дата нового лида'],
     'Дата подали заявку на комитет': ['Дата подали заявку на комитет', 'Дата подачи заявки на комитет',
                                       'Дата заявка на комитет', 'Дата заявки на комитет', 'Дата комитет',
@@ -419,7 +418,7 @@ def build_row(lead, user_map, pipeline_map, status_map, pipeline_status_map):
     updated_by = str(lead.get('updated_by') or '')
     pid = str(lead.get('pipeline_id') or '')
     sid = str(lead.get('status_id') or '')
-    first_line = get_lead_field(lead, '1-линия ответственный')
+    first_line, first_id = first_line_owner(lead, user_map)
 
     row = {
         'ID': lead.get('id') or '',
@@ -470,7 +469,8 @@ def build_row(lead, user_map, pipeline_map, status_map, pipeline_status_map):
         'Дата Встреча проведена': get_lead_field(lead, 'Дата Встреча проведена'),
 
         'Дата ЗИН 1-линия': get_lead_field(lead, 'Дата ЗИН 1-линия'),
-        '1-линия ответственный': (user_map.get(str(first_line), first_line) if not is_empty(first_line) else ''),
+        NAME_HEADER: first_line,
+        ID_HEADER: first_id,
         'галочка по фильтру (1-л)': get_lead_field(lead, 'галочка по фильтру (1-л)'),
         'галочка по фильтру (2-л)': get_lead_field(lead, 'галочка по фильтру (2-л)'),
         'Дата ЗИН 2-линия': get_lead_field(lead, 'Дата ЗИН 2-линия'),
@@ -655,6 +655,14 @@ def main():
     for r in rows:
         matrix.append([_cell(r.get(h, '')) for h in headers])
 
+    # Clear only the dedicated ID column beyond DZ when the report shrinks.
+    # Older templates without its header retain the original write footprint.
+    if headers.count(ID_HEADER) > 1:
+        raise RuntimeError(f"Повторяется заголовок {ID_HEADER}")
+    if ID_HEADER in headers:
+        letter = column_letter(headers.index(ID_HEADER) + 1)
+        values.clear(spreadsheetId=SPREADSHEET_ID,
+                     range=f"'{SHEET_NAME}'!{letter}{DATA_START_ROW}:{letter}").execute()
     clear_range = f"'{SHEET_NAME}'!A{DATA_START_ROW}:{LAST_COLUMN}{DATA_START_ROW + ROWS_TO_CLEAR}"
     values.clear(spreadsheetId=SPREADSHEET_ID, range=clear_range).execute()
 
