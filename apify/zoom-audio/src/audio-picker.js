@@ -43,3 +43,22 @@ export async function selectAudioOnly(page, log) {
   await download.click({ timeout: 10000 });
   return true;
 }
+
+// Zoom renamed the player menu to "More actions". Don't click the separate
+// "Download Recording 1" control, which can start video instead of audio.
+const moreLabel = /^(?:more(?: actions| options)?|ещ[её](?: действия)?|дополнительные действия|другие действия)$/i;
+export async function findRecordingDownload(page, findBulk) {
+  const direct = await findBulk();
+  if (direct) return direct;
+  const more = page.getByRole('button', {name: moreLabel});
+  await more.waitFor({state: 'visible', timeout: 5000}).catch(() => {});
+  if (!await more.isVisible().catch(() => false)) return null;
+  await more.click({timeout: 5000});
+  // The menu is rendered asynchronously, sometimes after an animation.
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const button = await findBulk();
+    if (button) return button;
+    await page.waitForTimeout(250);
+  }
+  return null;
+}

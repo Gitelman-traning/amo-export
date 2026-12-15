@@ -9,6 +9,8 @@ from pathlib import Path
 
 import requests
 import zoom_transcribe as z
+from datetime import date
+from zoom_guard import StopGuard
 
 JOURNAL = Path('zoom-backfill-results.json')
 
@@ -74,7 +76,7 @@ def prepare(row, nofunds):
         response.raise_for_status()
         run = response.json()['data']['id']
         result['apify_run'] = run
-        print(f'[{rid}] collecting audio; Apify {run}', flush=True)
+        print('Collecting audio', flush=True)
         for _ in range(65):
             response = requests.get(f'https://api.apify.com/v2/actor-runs/{run}',
                                     params={'token': z.APIFY_TOKEN}, timeout=60)
@@ -89,11 +91,11 @@ def prepare(row, nofunds):
             return {**result, 'status': 'error', 'reason': 'APIFY_' + status}
         item = z.apify_result(run)
         if not item.get('audio_url'):
-            reason = str(item.get('error') or 'NO_AUDIO_URL')
+            reason = str(item.get('audioError') or item.get('error') or 'NO_AUDIO_URL')
             # Only publish an error code, never Zoom URLs, cookies or passcodes.
             reason = reason if re.fullmatch(r'[A-Z_0-9-]{1,100}', reason) else 'NO_AUDIO_URL'
             return {**result, 'status': 'error', 'reason': reason}
-        print(f'[{rid}] audio ready; recognizing', flush=True)
+        print('Audio ready; recognizing', flush=True)
         audio_path = z.download_audio(item['audio_url'], item.get('finalUrl'),
                                       item.get('cookieHeader'), rid)
         dg = z.deepgram_transcribe(audio_path)
@@ -112,7 +114,19 @@ def prepare(row, nofunds):
 
 
 def main():
-    wanted = parse_ids(os.environ.get('BACKFILL_DEALS', ''))
+    selection = os.environ.get('BACKFILL_DEALS', '').strip()
+    window = '..' in selection
+    mode = os.environ.get('BACKFILL_MODE') or 'all'
+    if mode not in ('check', 'sample', 'all'):
+        raise ValueError('Invalid recovery mode')
+    if window:
+        start, end = [date.fromisoformat(value) for value in selection.split('..')]
+        if not 0 <= (end-start).days <= 62:
+            raise ValueError('Invalid recovery date range')
+        lower, upper = (int(day.strftime('%Y%m%d')) for day in (start, end))
+        wanted = []
+    else:
+        wanted = parse_ids(selection)
     for name in ('APIFY_TOKEN', 'DEEPGRAM_TOKEN', 'GOOGLE_SERVICE_ACCOUNT_JSON',
                  'GOOGLE_OAUTH_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_SECRET', 'GOOGLE_OAUTH_REFRESH_TOKEN'):
         if not os.environ.get(name):
@@ -121,19 +135,45 @@ def main():
     _, source = z.read_tab(sheets, z.ZOOM_TAB, z.ZOOM_HEADER_ROW)
     _, existing = read_dpd(sheets)
     by_id = {}
-    for item in source:
+    visible = set()
+    positions = {}
+    for num, item in enumerate(source, z.ZOOM_HEADER_ROW + 1):
         rid = str(item.get('ID') or '').strip()
         parsed = z.parse_row(item)
+        if window:
+            if not rid.isdigit() or not parsed or not lower <= z.diag_sort_key(item.get('Дата Диагностика проведена')) <= upper:
+                continue
+            if item.get('Транскрибация'):
+                visible.add(rid)
+            if rid not in by_id:
+                wanted.append(rid)
         if rid in wanted and parsed and rid not in by_id:
+            positions[rid] = num
             by_id[rid] = {'ID': rid, 'first_name': item.get('Основной контакт') or '', **parsed}
+    if window:
+        missing = [rid for rid in wanted if rid not in visible and not existing.get(rid, (None, False))[1]]
+        print(f'WINDOW candidates={len(wanted)} visible={len(visible)} missing={len(missing)} '
+              f'not_displayed={len(wanted)-len(visible)-len(missing)}', flush=True)
+        if len(missing) > 200 or not wanted:
+            raise ValueError('Check recovery window')
+        wanted = list(reversed(missing))
+    if mode == 'check':
+        return 0
+    if mode == 'sample':
+        wanted = [rid for rid in wanted if not existing.get(rid, (None, False))[1]][:1]
+        if not wanted:
+            raise ValueError('No pending recording to sample')
     results, pending = [], []
+    guard = StopGuard()
 
     def record(result):
         # Full recognition text stays in memory / approved destinations, not in artifacts.
-        clean = {k: v for k, v in result.items() if k != 'text'}
+        clean = {k: v for k, v in result.items() if k in ('status', 'source', 'reason', 'minutes', 'chars')}
+        clean['row'] = positions.get(result['deal'])
+        guard.observe(clean.get('reason', ''))
         results.append(clean)
         temporary = JOURNAL.with_suffix('.tmp')
-        temporary.write_text(json.dumps({'requested': wanted, 'results': results}, ensure_ascii=False, indent=2), encoding='utf-8')
+        temporary.write_text(json.dumps({'requested': len(wanted), 'results': results}, ensure_ascii=False, indent=2), encoding='utf-8')
         temporary.replace(JOURNAL)
         print(json.dumps(clean, ensure_ascii=False), flush=True)
 
@@ -146,10 +186,22 @@ def main():
             pending.append(by_id[rid])
     print(f'BACKFILL requested={len(wanted)} pending={len(pending)} workers=2', flush=True)
     nofunds = not z.deepgram_ok() if pending else False
+    if nofunds:
+        print('DEEPGRAM_NO_BALANCE', flush=True)
+        return 1
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        jobs = {pool.submit(prepare, row, nofunds): row for row in pending}
-        for future in concurrent.futures.as_completed(jobs):
-            row, result = jobs[future], future.result()
+        jobs = {}
+        remaining = iter(pending)
+        while True:
+            while not guard.stopped and len(jobs) < 2:
+                row = next(remaining, None)
+                if row is None:
+                    break
+                jobs[pool.submit(prepare, row, nofunds)] = row
+            if not jobs:
+                break
+            future = next(concurrent.futures.as_completed(jobs))
+            row, result = jobs.pop(future), future.result()
             if 'text' not in result:
                 record(result)
                 continue
@@ -172,6 +224,8 @@ def main():
                 result.pop('text', None)
                 result['status'], result['reason'] = 'error', 'GOOGLE_' + type(exc).__name__
             record(result)
+    if guard.stopped:
+        print(f'AUTO_STOP {guard.stopped}, not started: {len(wanted)-len(results)}', flush=True)
     totals = {key: sum(r['status'] == key for r in results) for key in ('ready', 'already_ready', 'error')}
     print('BACKFILL_DONE ' + json.dumps(totals), flush=True)
     return 1 if totals['error'] else 0

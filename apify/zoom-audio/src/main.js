@@ -1,7 +1,7 @@
 // src/main.js
 import { Actor, log } from 'apify';
 import { chromium } from 'playwright';
-import { selectAudioOnly } from './audio-picker.js';
+import { selectAudioOnly, findRecordingDownload } from './audio-picker.js';
 
 await Actor.init();
 
@@ -49,8 +49,6 @@ try {
     return `${v[0]}***${v[v.length - 1]}`;
   };
 
-  log.info(`INPUT.shareUrl(raw): ${JSON.stringify(shareUrlRaw)}`);
-  log.info(`INPUT.shareUrl(clean): ${JSON.stringify(shareUrl)}`);
   log.info(`INPUT.passcode.candidates=${JSON.stringify(passcodeCandidates.map(maskSecret))}`);
 
   let validUrl = null;
@@ -657,13 +655,13 @@ try {
       }
     }
 
-    log.warning('Exact bulk download button NOT found');
     return null;
   };
 
   // ---------- CLICK & COLLECT DOWNLOADS ----------
   log.info('STEP 8: click exact bulk download and collect files');
 
+  let audioFailure = 'NO_AUDIO_URL';
   const collectDownloadsAfterSingleClick = async () => {
     const collected = [];
     const seen = new Set();
@@ -681,22 +679,18 @@ try {
           url,
         });
 
-        log.info(`DOWNLOAD event: ${JSON.stringify({ suggestedFilename, url })}`);
       } catch {}
     };
 
     page.on('download', onDownload);
 
     try {
-      let btn = await findBulkDownloadButton();
+      const btn = await findRecordingDownload(page, findBulkDownloadButton);
       if (!btn) {
-        const more = page.getByRole('button', { name: /^(more|ещё|еще)$/i });
-        if (await more.isVisible().catch(() => false)) {
-          await more.click({ timeout: 5000 });
-          btn = await findBulkDownloadButton();
-        }
+        audioFailure = 'DOWNLOAD_MENU_NOT_FOUND';
+        log.warning(audioFailure);
+        return collected;
       }
-      if (!btn) return collected;
 
       const clicked = await clickSmart(btn);
       log.info(`Exact bulk download click result=${clicked}`);
@@ -724,7 +718,8 @@ try {
     60_000,
     'COLLECT_BULK_DOWNLOADS'
   ).catch(async (e) => {
-    log.warning(`collectDownloads timeout/error: ${String(e)}`);
+    audioFailure = 'AUDIO_PICKER_FAILED';
+    log.warning(audioFailure);
     await saveDebugPage(page, 'debug_audio_download');
     return [];
   });
@@ -741,7 +736,6 @@ try {
   if (!sniffedAudio.size && !bulkDownloads.some(item => hasAudioHint(item.url) || isM4A(item.suggestedFilename))) {
     htmlLinks = await extractMediaLinksFromHtml(page);
     log.info(`htmlLinks.length=${htmlLinks.length}`);
-    log.info(`htmlLinks.preview=${JSON.stringify(htmlLinks.slice(0, 10))}`);
   }
 
   // ---------- PICK URLS ----------
@@ -821,6 +815,7 @@ try {
     await Actor.pushData({
       ok: false,
       error: 'NO_FILES_CAPTURED',
+      audioError: audioFailure,
       finalUrl: page.url(),
       bulkDownloadsCount: bulkDownloads.length,
       bulkDownloadsPreview: bulkDownloads.slice(0, 10),
@@ -843,6 +838,7 @@ try {
     ok: true,
     finalUrl: page.url(),
     audio_url: audioUrl,
+    audioError: audioUrl ? null : audioFailure,
     video_url: videoUrl,
     subtitle_url: subtitleUrl,
     mediaType: audioUrl ? 'audio' : (videoUrl ? 'video' : 'subtitle'),
