@@ -47,3 +47,37 @@ test('resume after a successful retry without starting a second job', async()=>{
   const result=await initialRecordingState(page, async()=>({state}), ()=>true, async()=>{state='recording'});
   assert.equal(result.state,'recording');
 });
+
+test('a popup that opens on hover still offers the exact file picker', async()=>{
+  for (const onHover of [true, false]) {
+    let open=false, keys=0;
+    const page={
+      getByRole() {
+        return {
+          async waitFor(){},
+          async isVisible(){return true;},
+          async click(){
+            open=onHover;
+            throw Object.assign(new Error('pointer intercepted'),{name:'TimeoutError'});
+          },
+          async press(key){
+            assert.equal(key,'Enter');
+            keys++;
+            open=!open;
+          },
+        };
+      },
+      async waitForTimeout(){},
+    };
+    assert.equal(await findRecordingDownload(page, async()=>open?'bulk':null),'bulk');
+    assert.equal(keys,onHover?0:1);
+  }
+});
+
+test('unrelated menu errors cannot trigger a second action', async()=>{
+  const page={getByRole(){return {
+    async waitFor(){}, async isVisible(){return true;},
+    async click(){throw Error('closed');},
+  };}};
+  await assert.rejects(findRecordingDownload(page, async()=>null),/closed/);
+});

@@ -53,7 +53,21 @@ export async function findRecordingDownload(page, findBulk) {
   const more = page.getByRole('button', {name: moreLabel});
   await more.waitFor({state: 'visible', timeout: 5000}).catch(() => {});
   if (!await more.isVisible().catch(() => false)) return null;
-  await more.click({timeout: 5000});
+  try {
+    await more.click({timeout: 5000});
+  } catch (error) {
+    if (error.name !== 'TimeoutError') throw error;
+    // Zoom can expose the popup on hover and cover the More button before
+    // Playwright finishes clicking. Reuse it instead of toggling it closed.
+    const openItem = await findBulk();
+    if (openItem) {
+      console.info('DOWNLOAD_MENU: already open after pointer timeout');
+      return openItem;
+    }
+    if (!await more.isVisible().catch(() => false)) return null;
+    console.info('DOWNLOAD_MENU: opening with keyboard after pointer timeout');
+    await more.press('Enter', {timeout: 3000});
+  }
   // The menu is rendered asynchronously, sometimes after an animation.
   for (let attempt = 0; attempt < 10; attempt++) {
     const button = await findBulk();
