@@ -1,30 +1,38 @@
-name: Проба телефонии (BMI + OnlinePBX, только лог)
-
+name: BMI call cost analysis (read only)
 on:
   workflow_dispatch:
     inputs:
       date_from:
-        description: "С какой даты YYYY-MM-DD"
-        required: false
-        default: "2026-09-01"
+        description: "Start (YYYY-MM-DD)"
+        required: true
       date_to:
-        description: "По какую дату YYYY-MM-DD"
-        required: false
-        default: "2026-09-02"
-
+        description: "End (YYYY-MM-DD)"
+        required: true
+permissions:
+  contents: read
 jobs:
-  probe:
+  report:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r requirements.txt
-      - run: python probe_telephony.py
+      - run: python -m pip install --quiet requests==2.32.5 openpyxl==3.1.5 cryptography==46.0.5
+      - name: Summarize BMI usage in memory
+        run: python -I -B bmi_analysis.py
         env:
           BMI_API_KEY: ${{ secrets.BMI_API_KEY }}
-          ONLINEPBX_AUTH_KEY: ${{ secrets.ONLINEPBX_AUTH_KEY }}
-          PROBE_FROM: ${{ inputs.date_from }}
-          PROBE_TO: ${{ inputs.date_to }}
+          DATE_FROM: ${{ inputs.date_from }}
+          DATE_TO: ${{ inputs.date_to }}
+          REPORT_FILE: bmi.bin
+          REPORT_PUBLIC_KEY: 'MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAwTJDn4MJyaS8e+kLXE2VhW36sLai+UG1UkQi0eezhahYCVivq2gJ5FpMOFPAvhSELpGaV3yiYDn3SUm4FMveGuB1A73Rvfv6X74IZiJgZMEfCAm7CjJDatqHkxpla7/21XR0LG5Fh7/rFbvb/KPK9Q4YwI6SpZL25Z/6JwuKmTWOsEO+iowwhDAxczvPxbkXhLVZJt95qT9KB0LPd5iMAxoXWay6Lz1WI15TdZtSZEDdnkdXDdxVkNGgaD5SlJMrCehNaLOBdtijpkQCwkTZbX0J7lnn5LHrK8zmYw7VpANuqEplvSyamQB3F4VonA85FPvuzBm0jjmU9fO1zatWKOwkldb4ut02neRP5lBW2rMgU5KdDS/0lMSr0H6zQEIPZ62gYjJnUqoent5HjVAQeGLdhdU/jBYP1AZS3oS/246jjLrD6pkkX8ROZ7mj7KPEKHhXxsBVGinWt0kv4I9t3JP7hU/o7865aek46s+m6dABnR3CYDQXQ0N7dREk6R1nAgMBAAE='
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bmi-summary
+          path: bmi.bin
+          if-no-files-found: error
+          retention-days: 1
