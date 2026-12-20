@@ -19,9 +19,9 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    # 45 мин: в цепочке идут синк оплат, отчёт (пауза 240с), автозакрытие
-    # и тяжёлая активность 1-линии (~15 мин выкачки событий).
-    timeout-minutes: 45
+    # После синхронизации оплат ждём до 30 минут сверку обеих CRM.
+    # Оставляем время на автозакрытие и активность первой линии.
+    timeout-minutes: 75
     # При запуске по цепочке — только если выгрузка amoCRM прошла успешно.
     # При ручном запуске (workflow_dispatch) — всегда.
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
