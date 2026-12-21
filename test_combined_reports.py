@@ -1,3 +1,4 @@
+import json
 from datetime import date, timedelta
 from unittest import TestCase
 from unittest.mock import patch
@@ -20,6 +21,36 @@ def fixture():
 
 
 class CombinedTest(TestCase):
+    def test_update_only_the_four_diagnostic_counters(self):
+        blocks = fixture()
+        old = combine(DAY, blocks)
+        data = json.loads(blocks[1][1][1])
+        data["diagnostics"] = {"week": {"held": 12, "sales": 3}, "month": {"held": 1, "sales": 0}}
+        blocks[1] = make_snapshot(data)
+        line = "Факт по проведенным диагностикам: 99\nФакт по продажам: 88"
+        body = blocks[0][1][-1].replace("Продажи: 6", f"\nЗа неделю (29-01.01):\n{line}\n\nЗа месяц:\n{line}")
+        blocks[0][1][-1] = body
+        marketing, sales = combine(DAY, blocks)
+        self.assertEqual(marketing, old[0])
+        self.assertEqual(sales["message_text"].split("Диагносты:")[0],old[1]["message_text"].split("Диагносты:")[0])
+        self.assertTrue(sales["message_text"].endswith(
+            "Диагносты:\n\nЗа неделю (29-01.01):\nФакт по проведенным диагностикам: 12\nФакт по продажам: 3\n\n"
+            "За месяц:\nФакт по проведенным диагностикам: 1\nФакт по продажам: 0\n"
+            "Всего будущих участников: 10\nШортлист\nУчастников: 1"))
+        for malformed in (body.replace(line, "", 1), body.replace("За месяц:", "За год:"),
+                          body.replace("Факт по продажам:", "Продажи:")):
+            blocks[0][1][-1] = malformed
+            with self.assertRaises(IncompleteReport):
+                combine(DAY, blocks)
+
+    def test_snapshot_rejects_extra_or_unverified_diagnostic_values(self):
+        data = json.loads(fixture()[1][1][1])
+        for item in (None, {}, {"sales": -2, "held": 2}, {"sales": True, "held": 0},
+                     {"sales": 2, "held": 1, "id": 3}):
+            data["diagnostics"] = {"week": item, "month": {"held": 2, "sales": 3}}
+            with self.assertRaises(IncompleteReport):
+                make_snapshot(data)
+
     def test_both_sections_and_preserved_sales(self):
         result = combine(DAY, fixture())
         self.assertEqual([r["report_key"] for r in result], ["marketing", "sales"])

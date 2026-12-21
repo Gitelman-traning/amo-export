@@ -36,12 +36,22 @@ class NotReady(ValueError):
 def make_snapshot(result):
     # No deal references, contact data or Telegram destinations in the snapshot.
     data = {k: result[k] for k in ("date", "day", "week", "month", "sources")}
+    if "diagnostics" in result:
+        data["diagnostics"] = result["diagnostics"]
     validate(data)
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     return [[VERSION, data["date"]], [hashlib.sha256(payload.encode()).hexdigest(), payload]]
 
 
 def validate(data):
+    if "diagnostics" in data:
+        totals = data["diagnostics"]
+        check(isinstance(totals, dict) and totals.keys() == {"week", "month"},
+              "Invalid diagnostic periods")
+        for period in totals.values():
+            check(isinstance(period, dict) and period.keys() == {"held", "sales"}
+                  and all(type(n) is int and n >= 0 for n in period.values()),
+                  "Invalid diagnostic totals")
     for p in ("day", "week", "month"):
         for key in ("leads", "bookings"):
             value = data[p][key]
@@ -75,6 +85,21 @@ def first_line(period):
             f"Конверсия из лида в назначенную встречу: {percent}%")
 
 
+def diagnostics_tail(tail, totals):
+    head, separator, participants = tail.partition("Всего будущих участников:")
+    held, sales = "Факт по проведенным диагностикам", "Факт по продажам"
+    counters = re.compile(r"(?m)^(Факт по [^\n:]+):[ \t]*([0-9]+)[ \t]*$")
+    matches = list(counters.finditer(head))
+    check(separator and [m[1] for m in matches] == [held, sales, held, sales]
+          and head.count("За неделю") == head.count("За месяц:") == 1
+          and 0 <= head.index("За неделю") < matches[0].start() < matches[1].start()
+          < head.index("За месяц:") < matches[2].start(), "Unexpected diagnostics template")
+    counts = [totals[p][key] for p in ("week", "month") for key in ("held", "sales")]
+    for m, n in reversed(list(zip(matches, counts))):
+        head = head[:m.start(2)] + str(n) + head[m.end(2):]
+    return head + separator + participants
+
+
 def combine(day, blocks):
     table, snapshot, amo_date, crm_date, shortlist = blocks
     data = current(day, snapshot, amo_date, crm_date)
@@ -103,11 +128,13 @@ def combine(day, blocks):
             if sources:
                 text += "\nИз них\n" + "\n".join(sources)
         else:
-            # Keep the live diagnosticians, sales and import_clients blocks verbatim.
+            # Older snapshots use the original sheet. Never rewrite the payment block.
             delimiter = "\nДиагносты:"
             check(original.count(delimiter) == 1 and "Всего будущих участников:" in original,
                   "Unexpected sales template")
             tail = original.split(delimiter)[1]
+            if "diagnostics" in data:
+                tail = diagnostics_tail(tail, data["diagnostics"])
             if tail.endswith("Участников:"):
                 check(len(shortlist) == 1 and len(shortlist[0]) == 3 and
                       str(shortlist[0][0]).strip() == "Участников:" and
