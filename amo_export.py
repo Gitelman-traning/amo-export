@@ -531,8 +531,10 @@ def enrich_row(row, contact_map):
 def update_export_date(values, date_text):
     """Находит в листе строку с ключом export_date (колонка KO) и пишет дату в KP.
     От этой даты формулы в таблице строят отчёт — обновлять обязательно."""
-    rng = f"'{SHEET_NAME}'!{EXPORT_DATE_KEY_COL}:{EXPORT_DATE_VALUE_COL}"
-    rows = values.get(spreadsheetId=SPREADSHEET_ID, range=rng).execute().get('values', [])
+    # Только ключи. Таймаут после записи сделок не должен приводить к повторной
+    # очистке листа и повторному импорту. Запись одной и той же даты идемпотентна.
+    rng = f"'{SHEET_NAME}'!{EXPORT_DATE_KEY_COL}:{EXPORT_DATE_KEY_COL}"
+    rows = values.get(spreadsheetId=SPREADSHEET_ID, range=rng).execute(num_retries=3).get('values', [])
     for i, row in enumerate(rows, start=1):
         if row and str(row[0]).strip() == EXPORT_DATE_KEY:
             values.update(
@@ -540,10 +542,10 @@ def update_export_date(values, date_text):
                 range=f"'{SHEET_NAME}'!{EXPORT_DATE_VALUE_COL}{i}",
                 valueInputOption='USER_ENTERED',
                 body={'values': [[date_text]]},
-            ).execute()
+            ).execute(num_retries=3)
             print(f"export_date обновлён: {date_text} (ячейка {EXPORT_DATE_VALUE_COL}{i})")
             return
-    print(f"ВНИМАНИЕ: строка key={EXPORT_DATE_KEY} не найдена в колонке {EXPORT_DATE_KEY_COL} — дата не обновлена")
+    raise RuntimeError(f"Ключ {EXPORT_DATE_KEY} не найден в {EXPORT_DATE_KEY_COL}, дата отчёта не обновлена")
 
 
 def main():
