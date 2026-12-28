@@ -54,6 +54,14 @@ def audit(day):
     source = z.source_rows(sheets)
     _, indexed = z.read_dpd(sheets)
     count, complete, missing, hidden = summarize(source, indexed, day)
+    conflicts = z.review_ids(source, indexed)
+    lower = int((day - timedelta(days=7)).strftime('%Y%m%d'))
+    upper = int(day.strftime('%Y%m%d'))
+    review = [i for i, item in enumerate(source, z.ZOOM_HEADER_ROW + 1)
+              if lower <= z.diag_sort_key(item.get('Дата Диагностика проведена')) < upper
+              and z.deal_id(item.get('ID')) in conflicts
+              and not indexed.get(z.deal_id(item.get('ID')), (None, False))[1]
+              and z.parse_row(item)]
     status = night_status(day)
     print(f'ZOOM_CHECK night={status} expected={count} complete={complete} '
           f'missing={missing} not_displayed={hidden}')
@@ -69,6 +77,8 @@ def audit(day):
         lines.append(f'За 7 полных дней: готово {complete} из {count}.')
         if missing:
             lines.append(f'Нет документа в «дпд»: {missing}.')
+        if review:
+            lines.append('Проверьте привязку записи Zoom, строки ' + ', '.join(map(str, review[:10])) + '.')
         if hidden:
             lines.append(f'В «дпд» есть документ, но его не видно в ZOOM!M: {hidden}.')
     red = status != 'success' or (count and not complete)

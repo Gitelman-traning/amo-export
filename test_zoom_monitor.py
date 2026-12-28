@@ -12,7 +12,7 @@ from zoom_guard import report, StopGuard
 
 
 def row(number, day='14.12.26', result=''):
-    return {'ID': str(number), 'Код доступа': '', 'Ссылка zoom запись': 'https://example.zoom.us/rec/share/test',
+    return {'ID': str(number), 'Код доступа': '', 'Ссылка zoom запись': f'https://example.zoom.us/rec/share/test-{number}',
             'Дата Диагностика проведена': day, 'Транскрибация': result}
 
 

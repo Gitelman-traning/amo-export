@@ -24,6 +24,8 @@ import sys
 import time
 import tempfile
 from pathlib import Path
+from collections import defaultdict
+from urllib.parse import urlsplit, unquote
 from zoom_guard import StopGuard, report
 
 import requests
@@ -124,6 +126,8 @@ def parse_row(zoom_row):
 
     m = re.search(r"""https?://(?:[a-z0-9-]+\.)*zoom\.(?:us|com)/[^\s'"<>]+""", g, re.I)
     if not m:
+        return None
+    if not recording_key(m.group(0)):
         return None
     # The CRM exports the signed URL and a literal code in two separate cells.
     # Do not strip punctuation, a numeric prefix or '=' from an opaque token.
@@ -348,14 +352,55 @@ def has_result(value):
     return bool(text and not text.startswith('#'))
 
 
+def recording_key(url):
+    """Compare the recording, not a signed query, region or access code."""
+    try:
+        link = urlsplit(str(url or '').strip())
+    except ValueError:
+        return ''
+    if not re.fullmatch(r'(?:[a-z0-9-]+\.)*zoom\.(?:us|com)', link.hostname or ''):
+        return ''
+    path = unquote(link.path).rstrip('/')
+    return path if re.fullmatch(r'/rec/(?:share|play)/[^/\s]+', path) else ''
+
+
+class DpdIndex(dict):
+    def __init__(self):
+        super().__init__()
+        self.recordings = defaultdict(set)
+
+
+def review_ids(source, existing):
+    """Find conflicts globally, even for a single-ID retry or a narrow date range."""
+    owners = defaultdict(set)
+    for key, ids in getattr(existing, 'recordings', {}).items():
+        owners[key].update(ids)
+    keys = defaultdict(set)
+    for item in source:
+        rid = deal_id(item.get('ID'))
+        parsed = parse_row(item)
+        key = recording_key(parsed['share_url']) if parsed else ''
+        if key:
+            owners[key].add(rid)
+            if rid:
+                keys[rid].add(key)
+    return {rid for rid, records in keys.items()
+            if len(records) > 1 or any(len(owners[key]) > 1 for key in records)}
+
+
 def read_dpd(sheets):
     rows = sheets.get(spreadsheetId=MARKETING_SHEET_ID,
                       range=f"'{DPD_TAB}'!1:100000").execute().get('values', [])
     headers = rows[0]
     id_col, tr_col = headers.index('ID'), headers.index('transcribation')
-    indexed = {}
+    indexed = DpdIndex()
+    url_col = headers.index('zoom_share_url') if 'zoom_share_url' in headers else None
     for num, row in enumerate(rows[1:], 2):
         rid = deal_id(row[id_col]) if id_col < len(row) else ''
+        if url_col is not None and url_col < len(row):
+            key = recording_key(row[url_col])
+            if key:
+                indexed.recordings[key].add(rid)
         if not rid:
             continue
         ready = tr_col < len(row) and has_result(row[tr_col])
@@ -396,25 +441,25 @@ def prepare(row, nofunds):
             return {**result, 'text': transcript, 'source': 'shtab'}
         if nofunds:
             return {**result, 'status': 'error', 'reason': 'DEEPGRAM_NO_BALANCE'}
-        if (os.getenv("BACKFILL_MODE") == "sample" and rid.isdigit()
-                and os.getenv("BACKFILL_DEALS", "").strip() == rid):
+        stage = 'APIFY'
+        run = apify_start(row['share_url'], row['passcode'])
+        status = apify_wait(run)
+        if status != 'SUCCEEDED':
+            return {**result, 'status': 'error', 'reason': 'APIFY_' + status}
+        item = apify_result(run)
+        if item.get('audio_url'):
+            stage = 'DOWNLOAD'
+            audio_path = download_audio(item['audio_url'], item.get('finalUrl'), item.get('cookieHeader'), rid)
+        else:
+            reason = str(item.get('audioError') or item.get('error') or 'NO_AUDIO_URL')
+            if reason != 'AUDIO_PICKER_FAILED' or not recording_key(row['share_url']).startswith('/rec/share/'):
+                reason = reason if re.fullmatch(r'[A-Z_0-9-]{1,100}', reason) else 'NO_AUDIO_URL'
+                return {**result, 'status': 'error', 'reason': reason}
+            # Only retry file selection. Never retry paid transcription or a rejected passcode.
             stage = 'ZOOM_FILE_MENU'
             from zoom_audio_direct import download
             audio_path = download(row['share_url'], row['passcode'])
-        else:
-            stage = 'APIFY'
-            run = apify_start(row['share_url'], row['passcode'])
-            status = apify_wait(run)
-            if status != 'SUCCEEDED':
-                return {**result, 'status': 'error', 'reason': 'APIFY_' + status}
-            item = apify_result(run)
-            if not item.get('audio_url'):
-                reason = str(item.get('audioError') or item.get('error') or 'NO_AUDIO_URL')
-                # Only publish an error code, never Zoom URLs, cookies or passcodes.
-                reason = reason if re.fullmatch(r'[A-Z_0-9-]{1,100}', reason) else 'NO_AUDIO_URL'
-                return {**result, 'status': 'error', 'reason': reason}
-            stage = 'DOWNLOAD'
-            audio_path = download_audio(item['audio_url'], item.get('finalUrl'), item.get('cookieHeader'), rid)
+            print("ZOOM audio=audio_only_fallback", flush=True)
         stage = 'DEEPGRAM'
         dg = deepgram_transcribe(audio_path)
         transcript = dg['results']['channels'][0]['alternatives'][0]['transcript']
@@ -442,6 +487,14 @@ def persist(sheets, docs, drive, row, result):
         headers, current = read_dpd(sheets)
         if current.get(rid, (None, False))[1]:
             return {'deal': rid, 'status': 'already_ready'}
+        if 'num' in row:
+            fresh = source_rows(sheets)
+            if any(deal_id(item.get('ID')) == rid and has_result(item.get('Транскрибация')) for item in fresh):
+                return {'deal': rid, 'status': 'already_ready'}
+            matches = [parse_row(item) for item in fresh if deal_id(item.get('ID')) == rid]
+            if rid in review_ids(fresh, current) or not any(
+                    match and match['share_url'] == row['share_url'] for match in matches):
+                return {'deal': rid, 'status': 'error', 'reason': 'RECORDING_CHANGED'}
         doc_id = create_doc(docs, drive, rid, text)
         url = f'https://docs.google.com/document/d/{doc_id}/edit'
         save_result(sheets, headers, current, row, url)
@@ -462,8 +515,9 @@ def source_rows(sheets):
     return source
 
 
-def pending_rows(source, existing):
+def pending_rows(source, existing, *, review=None):
     pending = {}
+    conflicts = review_ids(source, existing)
     shown = {deal_id(item.get('ID')) for item in source if has_result(item.get('Транскрибация'))}
     for num, item in enumerate(source, ZOOM_HEADER_ROW + 1):
         rid = deal_id(item.get('ID'))
@@ -473,6 +527,10 @@ def pending_rows(source, existing):
             continue
         parsed = parse_row(item)
         if not parsed:
+            continue
+        if rid in conflicts:
+            if review is not None:
+                review.add(num)
             continue
         date_key = diag_sort_key(item.get('Дата Диагностика проведена'))
         if rid not in pending or date_key > pending[rid]['date']:
@@ -486,17 +544,31 @@ def main():
         raise ValueError('INVALID_DEAL')
     if MAX_PER_RUN < 1:
         raise ValueError('INVALID_LIMIT')
-    if not all([APIFY_TOKEN, DEEPGRAM_TOKEN, GOOGLE_SA_JSON, GOOGLE_OAUTH_CLIENT_ID,
+    preview = os.getenv('PREVIEW_ONLY') == 'true'
+    if not preview and not all([APIFY_TOKEN, DEEPGRAM_TOKEN, GOOGLE_SA_JSON, GOOGLE_OAUTH_CLIENT_ID,
                 GOOGLE_OAUTH_CLIENT_SECRET, GOOGLE_OAUTH_REFRESH_TOKEN]):
         raise RuntimeError('MISSING_CONFIGURATION')
-    sheets, docs, drive = google_clients()
+    if preview:
+        sheets = google_sheets(readonly=True)
+    else:
+        sheets, docs, drive = google_clients()
     source = source_rows(sheets)
     _, existing = read_dpd(sheets)
-    pending = pending_rows(source, existing)
+    review = set()
+    pending = pending_rows(source, existing, review=review)
     print(f'ZOOM rows={len(source)} queue={len(pending)} limit={MAX_PER_RUN}', flush=True)
+    warning = ''
+    if review:
+        lines = ', '.join(map(str, sorted(review)[:10]))
+        warning = f'\nНа сверку — {len(review)} стр. ZOOM с неоднозначной записью ({lines}).'
+        print(f'ZOOM review={len(review)} rows={lines}', flush=True)
+    if preview:
+        print(f'ZOOM preview only, would_process={min(len(pending), MAX_PER_RUN)}', flush=True)
+        return 0
     if not pending:
         if not ONLY_DEAL:
-            send_telegram("🟢 Zoom · очередь пуста, новых записей для обработки нет." + run_url_line())
+            message = "🟡 Zoom · нужна сверка" + warning if review else "🟢 Zoom · очередь пуста, новых записей для обработки нет."
+            send_telegram(message + run_url_line())
         return 0
 
     guard = StopGuard()
@@ -517,6 +589,8 @@ def main():
     failed = sum(guard.errors.values())
     skipped = len(pending) - failed - done
     message = report(done, len(pending), skipped, guard, reused)
+    if review:
+        message = message.replace('🟢 Zoom · расшифровки готовы', '🟡 Zoom · нужна сверка') + warning
     print(message)
     send_telegram(message + run_url_line())
     return 1 if guard.stopped or (failed and not done) else 0
@@ -529,6 +603,6 @@ if __name__ == '__main__':
         # Exceptions from the providers can contain signed links and secrets.
         code = str(exc) if isinstance(exc, RuntimeError) and re.fullmatch(r'[A-Z_0-9]{1,64}', str(exc)) else type(exc).__name__
         print('ZOOM_FATAL ' + code)
-        if not code.startswith('TELEGRAM_'):
+        if os.getenv('PREVIEW_ONLY') != 'true' and not code.startswith('TELEGRAM_'):
             send_telegram('🔴 Zoom · ночная обработка прервалась. Ошибка ' + code + run_url_line())
         sys.exit(1)

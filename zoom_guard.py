@@ -4,7 +4,7 @@ from collections import Counter
 # Failures tied to one recording do not establish a service outage.
 INDIVIDUAL = {'INVALID_SHARE_URL', 'RECORDING_NOT_FOUND', 'PASSCODE_REQUIRED',
               'STILL_ON_NEED_PASSWORD_PAGE', 'WRONG_PASSCODE', 'EMPTY_TRANSCRIPT',
-              'NO_ZOOM_LINK', 'RECORDING_PAGE_NOT_READY'}
+              'NO_ZOOM_LINK', 'RECORDING_PAGE_NOT_READY', 'RECORDING_CHANGED', 'RECORDING_CONFLICT'}
 
 
 class StopGuard:
@@ -29,6 +29,8 @@ def description(code):
     return {
         'DOWNLOAD_MENU_NOT_FOUND': 'Zoom не показал меню скачивания',
         'AUDIO_PICKER_FAILED': 'не удалось выбрать аудио в Zoom',
+        'RECORDING_CHANGED': 'перед сохранением изменилась привязка записи',
+        'RECORDING_CONFLICT': 'нужно проверить принадлежность записи',
         'NO_AUDIO_URL': 'Zoom не вернул ссылку на аудио',
         'NO_FILES_CAPTURED': 'Zoom не отдал файлы',
         'DEEPGRAM_NO_BALANCE': 'нет средств на Deepgram (402)',

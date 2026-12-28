@@ -1,4 +1,4 @@
-"""One-shot recovery through Zoom's Audio only download. No player scraping or video fallback."""
+"""Fallback for a failed Zoom file picker. Download only a single audio track."""
 from pathlib import Path
 import os
 import re

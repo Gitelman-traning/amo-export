@@ -40,8 +40,9 @@ def main():
     sheets, docs, drive = z.google_clients()
     source = z.source_rows(sheets)
     _, existing = z.read_dpd(sheets)
+    conflicts = z.review_ids(source, existing)
     by_id = {}
-    visible = set()
+    visible = {z.deal_id(item.get('ID')) for item in source if z.has_result(item.get('Транскрибация'))}
     positions = {}
     for num, item in enumerate(source, z.ZOOM_HEADER_ROW + 1):
         rid = z.deal_id(item.get('ID'))
@@ -49,14 +50,13 @@ def main():
         if window:
             if not rid or not parsed or not lower <= z.diag_sort_key(item.get('Дата Диагностика проведена')) <= upper:
                 continue
-            if z.has_result(item.get('Транскрибация')):
-                visible.add(rid)
             if rid not in by_id:
                 wanted.append(rid)
         if rid in wanted and parsed and rid not in by_id:
             positions[rid] = num
-            by_id[rid] = {'ID': rid, 'first_name': item.get('Основной контакт') or '', **parsed}
+            by_id[rid] = {'ID': rid, 'first_name': item.get('Основной контакт') or '', 'num': num, **parsed}
     if window:
+        visible.intersection_update(wanted)
         missing = [rid for rid in wanted if rid not in visible and not existing.get(rid, (None, False))[1]]
         print(f'WINDOW candidates={len(wanted)} visible={len(visible)} missing={len(missing)} '
               f'not_displayed={len(wanted)-len(visible)-len(missing)}', flush=True)
@@ -64,9 +64,13 @@ def main():
             raise ValueError('Check recovery window')
         wanted = list(reversed(missing))
     if mode == 'check':
+        review = [positions[rid] for rid in wanted if rid in positions and rid in conflicts
+                  and rid not in visible and not existing.get(rid, (None, False))[1]]
+        print(f'REVIEW count={len(review)} rows={sorted(review)[:10]}', flush=True)
         return 0
     if mode == 'sample':
-        wanted = [rid for rid in wanted if not existing.get(rid, (None, False))[1]][:1]
+        wanted = [rid for rid in wanted if rid not in visible and rid not in conflicts
+                  and not existing.get(rid, (None, False))[1]][:1]
         if not wanted:
             raise ValueError('No pending recording to sample')
     results, pending = [], []
@@ -84,8 +88,10 @@ def main():
         print(json.dumps(clean, ensure_ascii=False), flush=True)
 
     for rid in wanted:
-        if existing.get(rid, (None, False))[1]:
+        if rid in visible or existing.get(rid, (None, False))[1]:
             record({'deal': rid, 'status': 'already_ready'})
+        elif rid in conflicts:
+            record({'deal': rid, 'status': 'error', 'reason': 'RECORDING_CONFLICT'})
         elif rid not in by_id:
             record({'deal': rid, 'status': 'error', 'reason': 'NO_ZOOM_LINK'})
         else:
