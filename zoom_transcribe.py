@@ -396,19 +396,25 @@ def prepare(row, nofunds):
             return {**result, 'text': transcript, 'source': 'shtab'}
         if nofunds:
             return {**result, 'status': 'error', 'reason': 'DEEPGRAM_NO_BALANCE'}
-        stage = 'APIFY'
-        run = apify_start(row['share_url'], row['passcode'])
-        status = apify_wait(run)
-        if status != 'SUCCEEDED':
-            return {**result, 'status': 'error', 'reason': 'APIFY_' + status}
-        item = apify_result(run)
-        if not item.get('audio_url'):
-            reason = str(item.get('audioError') or item.get('error') or 'NO_AUDIO_URL')
-            # Only publish an error code, never Zoom URLs, cookies or passcodes.
-            reason = reason if re.fullmatch(r'[A-Z_0-9-]{1,100}', reason) else 'NO_AUDIO_URL'
-            return {**result, 'status': 'error', 'reason': reason}
-        stage = 'DOWNLOAD'
-        audio_path = download_audio(item['audio_url'], item.get('finalUrl'), item.get('cookieHeader'), rid)
+        if (os.getenv("BACKFILL_MODE") == "sample" and rid.isdigit()
+                and os.getenv("BACKFILL_DEALS", "").strip() == rid):
+            stage = 'ZOOM_FILE_MENU'
+            from zoom_audio_direct import download
+            audio_path = download(row['share_url'], row['passcode'])
+        else:
+            stage = 'APIFY'
+            run = apify_start(row['share_url'], row['passcode'])
+            status = apify_wait(run)
+            if status != 'SUCCEEDED':
+                return {**result, 'status': 'error', 'reason': 'APIFY_' + status}
+            item = apify_result(run)
+            if not item.get('audio_url'):
+                reason = str(item.get('audioError') or item.get('error') or 'NO_AUDIO_URL')
+                # Only publish an error code, never Zoom URLs, cookies or passcodes.
+                reason = reason if re.fullmatch(r'[A-Z_0-9-]{1,100}', reason) else 'NO_AUDIO_URL'
+                return {**result, 'status': 'error', 'reason': reason}
+            stage = 'DOWNLOAD'
+            audio_path = download_audio(item['audio_url'], item.get('finalUrl'), item.get('cookieHeader'), rid)
         stage = 'DEEPGRAM'
         dg = deepgram_transcribe(audio_path)
         transcript = dg['results']['channels'][0]['alternatives'][0]['transcript']
