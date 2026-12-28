@@ -66,7 +66,7 @@ class BackfillTests(unittest.TestCase):
             self.assertEqual(m.main(), 0)
         self.assertEqual(created, ['1', '2'])
         self.assertIn('E3', sheets.writes)  # existing ID 2 moved from row 2 after insertion
-        self.assertEqual(sheets.rows[2][0], '2')
+        self.assertEqual(sheets.rows[2][0], 2)
         self.assertTrue(sheets.rows[2][4].endswith('/doc2/edit'))
 
 

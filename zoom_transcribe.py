@@ -70,12 +70,16 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 #  Хелперы
 # ============================================================
 
-def safe_cell(v):
-    if v is None:
-        return ''
-    if isinstance(v, str) and v[:1] in ('=', '+', '-', '@'):
-        return "'" + v
-    return v
+def deal_id(value):
+    text = str(value if value is not None else '').strip()
+    return text if re.fullmatch(r'(?:[0-9]+|crmika:[1-9][0-9]*)', text) else ''
+
+
+def dpd_id_cell(rid):
+    # Existing amo lookups use numeric IDs. CRMika IDs and noncanonical IDs stay text.
+    if re.fullmatch(r'0|[1-9][0-9]{0,14}', rid):
+        return int(rid)
+    return rid
 
 
 def col_letter(idx0):
@@ -91,9 +95,13 @@ def strip_code_prefix(s):
     if s is None:
         return ''
     s = str(s).strip()
+    if s.startswith(('=', '+', '-', '@')):
+        return s
     s = re.sub(r'^.*?(?:секретн\w*\s*код|код\s*доступа|passcode|password|пароль|код)\s*[:\-–—]?\s*',
               '', s, count=1, flags=re.I)
     s = s.strip()
+    if s.startswith(('=', '+', '-', '@')):
+        return s
     s = re.sub(r'^[:\-–—\s]+', '', s)
     s = re.sub(r"[)\]'»]+$", '', s)
     return s.strip()
@@ -114,9 +122,15 @@ def parse_row(zoom_row):
     g = str(zoom_row.get('Ссылка zoom запись') or '').strip()
     h = zoom_row.get('Код доступа')
 
-    m = re.search(r"(https?://[^\s'<>]*zoom\.us[^\s'<>]*)", g, re.I)
+    m = re.search(r"""https?://(?:[a-z0-9-]+\.)*zoom\.(?:us|com)/[^\s'"<>]+""", g, re.I)
     if not m:
         return None
+    # The CRM exports the signed URL and a literal code in two separate cells.
+    # Do not strip punctuation, a numeric prefix or '=' from an opaque token.
+    if deal_id(zoom_row.get('ID')).startswith('crmika:') and m.group(0) == g:
+        value = str(h if h is not None else '').strip()
+        value = re.sub(r'^(?:секретный код|код доступа(?: к записи)?|код|пароль|(?:access |recording )?passcode|password)\s*[:：]\s*', '', value, count=1, flags=re.I)
+        return {'share_url': g, 'passcode': value}
     share_url = re.sub(r"[)\]'».,;]+$", '', m.group(0))
 
     code_from_g = None
@@ -125,7 +139,7 @@ def parse_row(zoom_row):
         kw = re.search(r"(?:секретн\w*\s*код|код\s*доступа|passcode|password|пароль|код)\s*[:\-–—]?\s*([^\s\r\n]+)",
                        tail, re.I)
         code_from_g = kw.group(1) if kw else tail.split()[-1]
-        if code_from_g:
+        if code_from_g and not code_from_g.startswith(('=', '+', '-', '@')):
             code_from_g = re.sub(r"[)\]'»]+$", '', code_from_g)
     if code_from_g and not re.search(r'[A-Za-z0-9]', code_from_g):
         code_from_g = None
@@ -302,7 +316,8 @@ def google_clients():
 
 def read_tab(values, tab, header_row=1):
     resp = values.get(spreadsheetId=MARKETING_SHEET_ID,
-                      range=f"'{tab}'!{header_row}:100000").execute()
+                      range=f"'{tab}'!{header_row}:100000",
+                      valueRenderOption='FORMATTED_VALUE').execute()
     data = resp.get('values', [])
     if not data:
         return [], []
@@ -340,7 +355,7 @@ def read_dpd(sheets):
     id_col, tr_col = headers.index('ID'), headers.index('transcribation')
     indexed = {}
     for num, row in enumerate(rows[1:], 2):
-        rid = str(row[id_col]).strip() if id_col < len(row) else ''
+        rid = deal_id(row[id_col]) if id_col < len(row) else ''
         if not rid:
             continue
         ready = tr_col < len(row) and has_result(row[tr_col])
@@ -350,23 +365,23 @@ def read_dpd(sheets):
 
 
 def save_result(sheets, headers, indexed, row, doc_url):
-    values = {'ID': row['ID'], 'first_name': row['first_name'],
+    rid = row['ID']
+    values = {'ID': dpd_id_cell(rid), 'first_name': str(row['first_name'] or ''),
               'zoom_share_url': row['share_url'], 'zoom_passcode': row['passcode'],
               'transcribation': doc_url}
-    rid = row['ID']
     if rid in indexed:
         num = indexed[rid][0]
         data = [{'range': f"'{DPD_TAB}'!{col_letter(headers.index(k))}{num}",
-                 'values': [[safe_cell(v)]]} for k, v in values.items() if k in headers]
+                 'values': [[v]]} for k, v in values.items() if k in headers]
         sheets.batchUpdate(spreadsheetId=MARKETING_SHEET_ID,
-                           body={'valueInputOption': 'USER_ENTERED', 'data': data}).execute()
+                           body={'valueInputOption': 'RAW', 'data': data}).execute()
     else:
         cells = [''] * len(headers)
         for key, value in values.items():
             if key in headers:
-                cells[headers.index(key)] = safe_cell(value)
+                cells[headers.index(key)] = value
         sheets.append(spreadsheetId=MARKETING_SHEET_ID, range=f"'{DPD_TAB}'!A1",
-                      valueInputOption='USER_ENTERED', insertDataOption='INSERT_ROWS',
+                      valueInputOption='RAW', insertDataOption='INSERT_ROWS',
                       body={'values': [cells]}).execute()
 
 
@@ -443,10 +458,10 @@ def source_rows(sheets):
 
 def pending_rows(source, existing):
     pending = {}
-    shown = {str(item.get('ID') or '').strip() for item in source if has_result(item.get('Транскрибация'))}
+    shown = {deal_id(item.get('ID')) for item in source if has_result(item.get('Транскрибация'))}
     for num, item in enumerate(source, ZOOM_HEADER_ROW + 1):
-        rid = str(item.get('ID') or '').strip()
-        if not rid.isdigit() or (ONLY_DEAL and rid != ONLY_DEAL):
+        rid = deal_id(item.get('ID'))
+        if not rid or (ONLY_DEAL and rid != ONLY_DEAL):
             continue
         if existing.get(rid, (None, False))[1] or rid in shown:
             continue
@@ -461,7 +476,7 @@ def pending_rows(source, existing):
 
 
 def main():
-    if ONLY_DEAL and not ONLY_DEAL.isdigit():
+    if ONLY_DEAL and not deal_id(ONLY_DEAL):
         raise ValueError('INVALID_DEAL')
     if MAX_PER_RUN < 1:
         raise ValueError('INVALID_LIMIT')

@@ -39,8 +39,8 @@ def summarize(source, indexed, day):
         key = z.diag_sort_key(item.get('Дата Диагностика проведена'))
         if not lower <= key < upper or not z.parse_row(item):
             continue
-        rid = str(item.get('ID') or '').strip()
-        if not rid.isdigit():
+        rid = z.deal_id(item.get('ID'))
+        if not rid:
             raise RuntimeError('ZOOM_INVALID_ID')
         expected.add(rid)
         if z.has_result(item.get('Транскрибация')):

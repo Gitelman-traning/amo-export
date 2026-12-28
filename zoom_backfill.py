@@ -14,8 +14,8 @@ JOURNAL = Path('zoom-backfill-results.json')
 
 def parse_ids(value):
     parts = [p.strip() for p in value.split(',') if p.strip()]
-    if not parts or len(parts) > 200 or any(not p.isdigit() for p in parts):
-        raise ValueError('Provide 1–200 numeric deal IDs separated by commas')
+    if not parts or len(parts) > 200 or any(not z.deal_id(p) for p in parts):
+        raise ValueError('Provide 1–200 amo or crmika:<ID> deal IDs separated by commas')
     return list(dict.fromkeys(parts))
 
 
@@ -44,10 +44,10 @@ def main():
     visible = set()
     positions = {}
     for num, item in enumerate(source, z.ZOOM_HEADER_ROW + 1):
-        rid = str(item.get('ID') or '').strip()
+        rid = z.deal_id(item.get('ID'))
         parsed = z.parse_row(item)
         if window:
-            if not rid.isdigit() or not parsed or not lower <= z.diag_sort_key(item.get('Дата Диагностика проведена')) <= upper:
+            if not rid or not parsed or not lower <= z.diag_sort_key(item.get('Дата Диагностика проведена')) <= upper:
                 continue
             if z.has_result(item.get('Транскрибация')):
                 visible.add(rid)
